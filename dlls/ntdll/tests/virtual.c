@@ -2420,7 +2420,7 @@ static int get_syscall_id( void *code )
     if ((instr[0] & 0xffe0001f) == 0xd4000001 && instr[1] == 0xd65f03c0)  /* windows */
         return (instr[0] >> 5) & 0xffff;
     if ((instr[0] & 0xffe0001f) == 0xd2800008 && instr[1] == 0xaa1e03e9 &&
-        instr[3] == 0xf9400210 && instr[4] == 0xd63f0200 && instr[5] == 0xd65f03c0) /* wine */
+        instr[2] == 0xf9408250 && instr[3] == 0xd63f0200 && instr[4] == 0xd65f03c0) /* wine */
         return (instr[0] >> 5) & 0xffff;
 #elif defined __arm__
     const USHORT *instr = code;

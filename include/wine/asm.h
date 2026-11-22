@@ -244,16 +244,17 @@
     __ASM_GLOBAL_FUNC( __wine_syscall, "jmp *(" __ASM_NAME("__wine_syscall_dispatcher") ")" )
 # endif
 #elif defined __aarch64__
+/* The dispatcher is read from the TEB (teb->WOW32Reserved, as on ARM) rather than through a pointer in
+ * ntdll's data, so that a copy of a thunk keeps working: some anti-tamper code maps a private copy of
+ * ntdll and calls its syscall thunks, which on Windows are self-contained "svc #N; ret". */
 # define __ASM_SYSCALL_FUNC(id,name) \
     __ASM_GLOBAL_FUNC( name, \
                        ".seh_endprologue\n\t" \
                        "mov x8, #(" #id ")\n\t" \
                        "mov x9, x30\n\t" \
-                       "ldr x16, 1f\n\t" \
-                       "ldr x16, [x16]\n\t" \
+                       "ldr x16, [x18, #0x100]\n\t" /* teb->WOW32Reserved */ \
                        "blr x16\n\t" \
-                       "ret\n" \
-                       "1:\t.quad " __ASM_NAME("__wine_syscall_dispatcher") )
+                       "ret" )
 #elif defined __arm64ec__
 # define __ASM_SYSCALL_FUNC(id,name) \
     asm( ".seh_proc \"#" #name "$hp_target\"\n\t" \

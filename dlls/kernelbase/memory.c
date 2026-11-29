@@ -139,7 +139,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH FlushInstructionCache( HANDLE process, LPCVOID add
     return TRUE;
 }
 #else
-static BOOL flush_instruction_cache( HANDLE process, LPCVOID addr, SIZE_T size )
+static BOOL __attribute__((used)) flush_instruction_cache( HANDLE process, LPCVOID addr, SIZE_T size )
 {
     CROSS_PROCESS_WORK_LIST *list;
 

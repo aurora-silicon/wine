@@ -558,8 +558,8 @@ NTSTATUS WINAPI wow64_NtProtectVirtualMemory( UINT *args )
     {
         put_addr( addr32, addr );
         put_size( size32, size );
-        *old_prot_ptr = old_prot;
     }
+    *old_prot_ptr = old_prot;  /* set on failure too */
     return status;
 }
 

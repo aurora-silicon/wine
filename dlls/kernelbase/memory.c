@@ -132,13 +132,6 @@ BOOL WINAPI DECLSPEC_HOTPATCH FlushViewOfFile( const void *base, SIZE_T size )
 /****************************************************************************
  *           FlushInstructionCache   (kernelbase.@)
  */
-#if defined(__i386__) || defined(__x86_64__)
-BOOL WINAPI DECLSPEC_HOTPATCH FlushInstructionCache( HANDLE process, LPCVOID addr, SIZE_T size )
-{
-    /* X86 processors have coherent instruction and data caches, no need to do anything */
-    return TRUE;
-}
-#else
 static BOOL __attribute__((used)) flush_instruction_cache( HANDLE process, LPCVOID addr, SIZE_T size )
 {
     CROSS_PROCESS_WORK_LIST *list;
@@ -172,7 +165,6 @@ BOOL WINAPI DECLSPEC_HOTPATCH FlushInstructionCache( HANDLE process, LPCVOID add
 {
     return flush_instruction_cache( process, addr, size );
 }
-#endif
 #endif
 
 /***********************************************************************

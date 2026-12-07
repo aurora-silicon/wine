@@ -626,6 +626,7 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
     }
 
     case MemoryRegionInformation: /* MEMORY_REGION_INFORMATION */
+    case MemoryRegionInformationEx:
     {
         if (len < sizeof(MEMORY_REGION_INFORMATION32))
             status = STATUS_INFO_LENGTH_MISMATCH;

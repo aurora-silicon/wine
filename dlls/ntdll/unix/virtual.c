@@ -6117,7 +6117,7 @@ static unsigned int get_basic_memory_info( HANDLE process, LPCVOID addr,
 }
 
 static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY_REGION_INFORMATION *info,
-                                            SIZE_T len, SIZE_T *res_len )
+                                            SIZE_T len, SIZE_T *res_len, BOOL extended )
 {
     char *base, *region_start, *region_end;
     struct file_view *view;
@@ -6125,8 +6125,10 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
     BOOL fake_reserved;
     sigset_t sigset;
     SIZE_T size;
+    SIZE_T min_len = extended ? FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId)
+                              : FIELD_OFFSET(MEMORY_REGION_INFORMATION, CommitSize);
 
-    if (len < FIELD_OFFSET(MEMORY_REGION_INFORMATION, CommitSize))
+    if (len < min_len)
         return STATUS_INFO_LENGTH_MISMATCH;
 
     if (process != NtCurrentProcess())
@@ -6145,9 +6147,17 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
     {
         info->AllocationBase = view->base;
         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
-        info->RegionType = 0; /* FIXME */
-        if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, CommitSize))
-            info->RegionSize = view->size;
+        info->RegionType = 0;
+        if (extended)
+        {
+            if (view->protect & SEC_IMAGE) info->MappedImage = 1;
+            else if (view->protect & SEC_FILE) info->MappedDataFile = 1;
+            else if (view->protect & (SEC_RESERVE | SEC_COMMIT)) info->MappedPageFile = 1;
+            else info->Private = 1;
+            if (view->protect & VPROT_FREE_PLACEHOLDER) info->PlaceholderReservation = 1;
+            if (view->protect & VPROT_WRITEWATCH) info->MappedWriteWatch = 1;
+        }
+        info->RegionSize = view->size;
         if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId))
         {
             base = region_start;
@@ -6171,14 +6181,27 @@ static unsigned int get_memory_region_info( HANDLE process, LPCVOID addr, MEMORY
         }
         info->AllocationBase = region_start;
         info->AllocationProtect = PAGE_NOACCESS;
-        info->RegionType = 0; /* FIXME */
+        info->RegionType = 0;
+        if (extended) info->Private = 1;
         info->RegionSize = region_end - region_start;
-        info->CommitSize = 0;
+        if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId))
+            info->CommitSize = 0;
     }
+
+    if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, NodePreference))
+        info->PartitionId = 0;
+    if (len >= sizeof(*info))
+        info->NodePreference = 0;
 
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
 
-    if (res_len) *res_len = sizeof(*info);
+    if (res_len)
+    {
+        if (len >= sizeof(*info)) *res_len = sizeof(*info);
+        else if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId))
+            *res_len = FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId);
+        else *res_len = FIELD_OFFSET(MEMORY_REGION_INFORMATION, CommitSize);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -6578,7 +6601,9 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
             return get_memory_section_name( process, addr, buffer, len, res_len );
 
         case MemoryRegionInformation:
-            return get_memory_region_info( process, addr, buffer, len, res_len );
+        case MemoryRegionInformationEx:
+            return get_memory_region_info( process, addr, buffer, len, res_len,
+                                           info_class == MemoryRegionInformationEx );
 
         case MemoryImageInformation:
             return get_memory_image_info( process, addr, buffer, len, res_len );

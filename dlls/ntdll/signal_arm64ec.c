@@ -73,6 +73,8 @@ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX] = { [PF_AVX_IN
 static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
 extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
 
+static ULONG_PTR __attribute__((used)) highest_user_address;
+
 static inline CHPE_V2_CPU_AREA_INFO *get_arm64ec_cpu_area(void)
 {
     return NtCurrentTeb()->ChpeV2CpuAreaInfo;
@@ -1501,6 +1503,8 @@ BOOLEAN WINAPI RtlIsEcCode( ULONG_PTR ptr )
 {
     const UINT64 *map = (const UINT64 *)NtCurrentTeb()->Peb->EcCodeBitMap;
     ULONG_PTR page = ptr / page_size;
+
+    if (ptr > highest_user_address) return FALSE;
     return (map[page / 64] >> (page & 63)) & 1;
 }
 
@@ -2008,6 +2012,11 @@ static void __attribute__((naked)) arm64x_check_call(void)
 {
     asm( ".seh_proc \"#arm64x_check_call\"\n\t"
          ".seh_endprologue\n\t"
+         /* check dest is within the user address space covered by EcCodeBitMap */
+         "adrp x16, highest_user_address\n\t"
+         "ldr x16, [x16, #:lo12:highest_user_address]\n\t"
+         "cmp x11, x16\n\t"
+         "b.hi .Lexit\n\t"
          /* check for EC code */
          "ldr x16, [x18, #0x60]\n\t"        /* peb */
          "lsr x17, x11, #18\n\t"            /* dest / page_size / 64 */
@@ -2233,11 +2242,15 @@ void WINAPI LdrInitializeThunk( CONTEXT *arm_context, ULONG_PTR unk2, ULONG_PTR 
 
     if (!__os_arm64x_check_call)
     {
+        SYSTEM_BASIC_INFORMATION sbi;
+
         __os_arm64x_check_call = arm64x_check_call_early;
         __os_arm64x_check_icall = arm64x_check_icall_early;
         __os_arm64x_check_icall_cfg = arm64x_check_icall_early;
         __os_arm64x_get_x64_information = LdrpGetX64Information;
         __os_arm64x_set_x64_information = LdrpSetX64Information;
+        if (!NtQuerySystemInformation( SystemBasicInformation, &sbi, sizeof(sbi), NULL ))
+            highest_user_address = (ULONG_PTR)sbi.HighestUserAddress;
     }
 
     init_xcontext( &context, (ARM64_NT_CONTEXT *)arm_context );

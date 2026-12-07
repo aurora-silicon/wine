@@ -1583,14 +1583,125 @@ BOOL WINAPI GetSystemCpuSetInformation(SYSTEM_CPU_SET_INFORMATION *info, ULONG b
 }
 
 
+static BOOL cpu_set_ids_to_mask( const ULONG *cpu_set_ids, ULONG count, ULONG_PTR *mask_out )
+{
+    SYSTEM_CPU_SET_INFORMATION *sets;
+    ULONG len = 0, i, nsets;
+    ULONG_PTR mask = 0;
+
+    if (count && !cpu_set_ids)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    if (!count)
+    {
+        *mask_out = 0;
+        return TRUE;
+    }
+
+    GetSystemCpuSetInformation( NULL, 0, &len, NULL, 0 );
+    if (!len) return FALSE;
+
+    sets = RtlAllocateHeap( GetProcessHeap(), 0, len );
+    if (!sets)
+    {
+        SetLastError( ERROR_OUTOFMEMORY );
+        return FALSE;
+    }
+    if (!GetSystemCpuSetInformation( sets, len, &len, NULL, 0 ))
+    {
+        RtlFreeHeap( GetProcessHeap(), 0, sets );
+        return FALSE;
+    }
+
+    nsets = len / sizeof(*sets);
+    for (i = 0; i < count; ++i)
+    {
+        ULONG j;
+        BOOL found = FALSE;
+
+        for (j = 0; j < nsets; ++j)
+        {
+            if (sets[j].Type == CpuSetInformation && sets[j].CpuSet.Id == cpu_set_ids[i])
+            {
+                BYTE idx = sets[j].CpuSet.LogicalProcessorIndex;
+                if (idx < sizeof(ULONG_PTR) * 8)
+                    mask |= (ULONG_PTR)1 << idx;
+                found = TRUE;
+                break;
+            }
+        }
+        if (!found)
+        {
+            RtlFreeHeap( GetProcessHeap(), 0, sets );
+            SetLastError( ERROR_INVALID_PARAMETER );
+            return FALSE;
+        }
+    }
+
+    RtlFreeHeap( GetProcessHeap(), 0, sets );
+    *mask_out = mask;
+    return TRUE;
+}
+
+
 /***********************************************************************
  *           SetThreadSelectedCpuSets   (kernelbase.@)
  */
 BOOL WINAPI SetThreadSelectedCpuSets(HANDLE thread, const ULONG *cpu_set_ids, ULONG count)
 {
-    FIXME( "thread %p, cpu_set_ids %p, count %lu stub.\n", thread, cpu_set_ids, count );
+    THREAD_BASIC_INFORMATION tbi;
+    ULONG_PTR proc_mask = 0, req_mask = 0, mask;
+    HANDLE proc = NULL;
+    NTSTATUS status;
 
-    return TRUE;
+    TRACE( "thread %p, cpu_set_ids %p, count %lu.\n", thread, cpu_set_ids, count );
+
+    status = NtQueryInformationThread( thread, ThreadBasicInformation, &tbi, sizeof(tbi), NULL );
+    if (!status)
+    {
+        if (tbi.ClientId.UniqueProcess == UlongToHandle( GetCurrentProcessId() ))
+            proc = GetCurrentProcess();
+        else
+            proc = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, HandleToULong( tbi.ClientId.UniqueProcess ));
+    }
+    else if (status == STATUS_ACCESS_DENIED)
+    {
+        /* Handles opened with only THREAD_SET_LIMITED_INFORMATION cannot be queried. */
+        proc = GetCurrentProcess();
+    }
+    else
+    {
+        return set_ntstatus( status );
+    }
+
+    if (!cpu_set_ids_to_mask( cpu_set_ids, count, &req_mask ))
+    {
+        if (proc && proc != GetCurrentProcess()) CloseHandle( proc );
+        return FALSE;
+    }
+
+    if (proc)
+    {
+        status = NtQueryInformationProcess( proc, ProcessAffinityMask, &proc_mask, sizeof(proc_mask), NULL );
+        if (proc != GetCurrentProcess()) CloseHandle( proc );
+    }
+    if (!proc || status)
+    {
+        SYSTEM_BASIC_INFORMATION sbi;
+        status = NtQuerySystemInformation( SystemBasicInformation, &sbi, sizeof(sbi), NULL );
+        if (status) return set_ntstatus( status );
+        proc_mask = sbi.ActiveProcessorsAffinityMask;
+    }
+
+    mask = count ? (req_mask & proc_mask) : proc_mask;
+    if (!mask)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    return set_ntstatus( NtSetInformationThread( thread, ThreadAffinityMask, &mask, sizeof(mask) ));
 }
 
 
@@ -1599,9 +1710,25 @@ BOOL WINAPI SetThreadSelectedCpuSets(HANDLE thread, const ULONG *cpu_set_ids, UL
  */
 BOOL WINAPI SetProcessDefaultCpuSets(HANDLE process, const ULONG *cpu_set_ids, ULONG count)
 {
-    FIXME( "process %p, cpu_set_ids %p, count %lu stub.\n", process, cpu_set_ids, count );
+    SYSTEM_BASIC_INFORMATION sbi;
+    ULONG_PTR req_mask = 0, mask;
+    NTSTATUS status;
 
-    return TRUE;
+    TRACE( "process %p, cpu_set_ids %p, count %lu.\n", process, cpu_set_ids, count );
+
+    if (!cpu_set_ids_to_mask( cpu_set_ids, count, &req_mask ))
+        return FALSE;
+
+    status = NtQuerySystemInformation( SystemBasicInformation, &sbi, sizeof(sbi), NULL );
+    if (status) return set_ntstatus( status );
+
+    mask = count ? (req_mask & sbi.ActiveProcessorsAffinityMask) : sbi.ActiveProcessorsAffinityMask;
+    if (!mask)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    return set_ntstatus( NtSetInformationProcess( process, ProcessAffinityMask, &mask, sizeof(mask) ));
 }
 
 

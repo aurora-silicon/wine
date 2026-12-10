@@ -1036,14 +1036,18 @@ BOOL get_vulkan_gpus( struct list *gpus )
     {
         struct gpu_info *gpu;
 
-        /* Ignore Khronos vendor IDs */
-        if (devinfo[i].properties2.properties.vendorID >= 0x10000) continue;
+        /* Software rasterizers are not GPUs */
+        if (devinfo[i].properties2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) continue;
 
         if (!(gpu = calloc( 1, sizeof(*gpu) ))) break;
         memcpy( &gpu->uuid, devinfo[i].id.deviceUUID, sizeof(gpu->uuid) );
         gpu->name = strdup( devinfo[i].properties2.properties.deviceName );
-        gpu->pci_id.vendor = devinfo[i].properties2.properties.vendorID;
-        gpu->pci_id.device = devinfo[i].properties2.properties.deviceID;
+        /* Ignore Khronos vendor IDs, they are not PCI IDs */
+        if (devinfo[i].properties2.properties.vendorID < 0x10000)
+        {
+            gpu->pci_id.vendor = devinfo[i].properties2.properties.vendorID;
+            gpu->pci_id.device = devinfo[i].properties2.properties.deviceID;
+        }
 
         for (j = 0; j < devinfo[i].mem_properties.memoryHeapCount; j++)
         {

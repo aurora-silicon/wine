@@ -3308,6 +3308,39 @@ static void test_file_both_information(void)
     CloseHandle( h );
 }
 
+static void test_file_allocation_information(void)
+{
+    FILE_ALLOCATION_INFORMATION alloc;
+    FILE_STANDARD_INFORMATION std;
+    IO_STATUS_BLOCK io;
+    char buffer[100] = {0};
+    NTSTATUS status;
+    DWORD written;
+    HANDLE h;
+
+    if (!(h = create_temp_file(0))) return;
+    ok( WriteFile( h, buffer, sizeof(buffer), &written, NULL ), "WriteFile failed, error %lu\n", GetLastError() );
+
+    /* a bigger allocation reserves space, the end of file stays */
+    alloc.AllocationSize.QuadPart = 0x10000;
+    status = pNtSetInformationFile( h, &io, &alloc, sizeof(alloc), FileAllocationInformation );
+    ok( status == STATUS_SUCCESS, "got %#lx\n", status );
+    status = pNtQueryInformationFile( h, &io, &std, sizeof(std), FileStandardInformation );
+    ok( status == STATUS_SUCCESS, "got %#lx\n", status );
+    ok( std.EndOfFile.QuadPart == sizeof(buffer), "got end of file %#I64x\n", std.EndOfFile.QuadPart );
+    ok( std.AllocationSize.QuadPart >= 0x10000, "got allocation size %#I64x\n", std.AllocationSize.QuadPart );
+
+    /* a smaller allocation truncates the file */
+    alloc.AllocationSize.QuadPart = 10;
+    status = pNtSetInformationFile( h, &io, &alloc, sizeof(alloc), FileAllocationInformation );
+    ok( status == STATUS_SUCCESS, "got %#lx\n", status );
+    status = pNtQueryInformationFile( h, &io, &std, sizeof(std), FileStandardInformation );
+    ok( status == STATUS_SUCCESS, "got %#lx\n", status );
+    ok( std.EndOfFile.QuadPart == 10, "got end of file %#I64x\n", std.EndOfFile.QuadPart );
+
+    CloseHandle( h );
+}
+
 static NTSTATUS nt_get_file_attrs(const char *name, DWORD *attrs)
 {
     WCHAR nameW[MAX_PATH];
@@ -7439,6 +7472,7 @@ START_TEST(file)
     test_file_basic_information();
     test_file_all_information();
     test_file_both_information();
+    test_file_allocation_information();
     test_file_name_information();
     test_file_full_size_information();
     test_file_all_name_information();

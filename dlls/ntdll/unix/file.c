@@ -5505,13 +5505,42 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
         break;
 
     case FileAllocationInformation:
-    {
-        const FILE_ALLOCATION_INFORMATION *info = ptr;
+        if (len >= sizeof(FILE_ALLOCATION_INFORMATION))
+        {
+            const FILE_ALLOCATION_INFORMATION *info = ptr;
+            enum server_fd_type type;
+            struct stat st;
 
-        FIXME("FileAllocationInformation AllocationSize %p stub.\n", (void *)(ULONG_PTR)info->AllocationSize.QuadPart);
-        io->Status = STATUS_SUCCESS;
+            if ((status = server_get_unix_fd( handle, FILE_WRITE_DATA, &fd, &needs_close, &type, NULL )))
+                return io->Status = status;
+
+            if (type == FD_TYPE_DIR) status = STATUS_INVALID_PARAMETER;
+            else if (type != FD_TYPE_FILE) status = STATUS_OBJECT_TYPE_MISMATCH;
+            else if (info->AllocationSize.QuadPart < 0) status = STATUS_INVALID_PARAMETER;
+            else if (fstat( fd, &st ) == -1) status = errno_to_status( errno );
+            else if (info->AllocationSize.QuadPart < st.st_size)
+            {
+                SERVER_START_REQ( set_fd_eof_info )
+                {
+                    req->handle = wine_server_obj_handle( handle );
+                    req->eof    = info->AllocationSize.QuadPart;
+                    status = wine_server_call( req );
+                }
+                SERVER_END_REQ;
+            }
+#ifdef FALLOC_FL_KEEP_SIZE
+            else if (info->AllocationSize.QuadPart > 0)
+            {
+                /* the allocation is only a hint, ignore file systems that can't reserve space */
+                if (fallocate( fd, FALLOC_FL_KEEP_SIZE, 0, info->AllocationSize.QuadPart ) == -1 &&
+                    errno != EOPNOTSUPP && errno != ENOSYS)
+                    status = errno_to_status( errno );
+            }
+#endif
+            if (needs_close) close( fd );
+        }
+        else status = STATUS_INVALID_PARAMETER_3;
         break;
-    }
 
     case FilePipeInformation:
         if (len >= sizeof(FILE_PIPE_INFORMATION))

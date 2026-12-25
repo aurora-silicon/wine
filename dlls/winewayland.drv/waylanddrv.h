@@ -241,9 +241,13 @@ struct wayland_client_surface
 {
     struct client_surface client;
     HWND toplevel;
+    struct wl_surface *parent_wl_surface;
     struct wl_surface *wl_surface;
     struct wl_subsurface *wl_subsurface;
     struct wp_viewport *wp_viewport;
+    int x, y, width, height;
+    BOOL opaque;
+    BOOL has_geometry;
 };
 
 struct wayland_shm_buffer

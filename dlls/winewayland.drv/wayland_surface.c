@@ -584,14 +584,17 @@ static void wayland_surface_reconfigure_size(struct wayland_surface *surface,
  *          wayland_surface_reconfigure_client
  *
  * Reconfigures the subsurface covering the client area.
+ * Returns TRUE if parent-surface state changed and requires a parent commit.
  */
-static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
+static BOOL wayland_surface_reconfigure_client(struct wayland_surface *surface,
                                                struct wayland_client_surface *client,
-                                               const RECT *client_rect)
+                                               const RECT *client_rect,
+                                               BOOL reattached)
 {
     struct wayland_window_config *window = &surface->window;
     int client_x, client_y, x, y;
     int client_width, client_height, width, height;
+    BOOL opaque, parent_changed, size_changed;
 
     /* The offset of the client area origin relatively to the window origin. */
     client_x = client_rect->left + window->client_rect.left - window->rect.left;
@@ -604,18 +607,67 @@ static void wayland_surface_reconfigure_client(struct wayland_surface *surface,
     wayland_surface_coords_from_window(surface, client_width, client_height,
                                        &width, &height);
 
-    TRACE("hwnd=%p subsurface=%d,%d+%dx%d\n", surface->hwnd, x, y, width, height);
+    /* We can't have a 0x0 destination, use 1x1 instead. */
+    if (width == 0 || height == 0)
+    {
+        width = 1;
+        height = 1;
+    }
 
-    if (client->wl_subsurface)
+    opaque = !(NtUserGetWindowLongW(client->client.hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) &&
+             !(NtUserGetWindowLongW(surface->hwnd, GWL_EXSTYLE) & WS_EX_LAYERED);
+
+    parent_changed = reattached || !client->has_geometry ||
+                     x != client->x || y != client->y;
+    size_changed = reattached || !client->has_geometry ||
+                   width != client->width || height != client->height;
+
+    if (!parent_changed && !size_changed && opaque == client->opaque)
+        return FALSE;
+
+    TRACE("hwnd=%p subsurface=%d,%d+%dx%d opaque=%u\n",
+          surface->hwnd, x, y, width, height, opaque);
+
+    if (parent_changed && client->wl_subsurface)
     {
         wl_subsurface_set_position(client->wl_subsurface, x, y);
         wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
     }
 
-    if (width != 0 && height != 0)
+    if (size_changed)
         wp_viewport_set_destination(client->wp_viewport, width, height);
-    else /* We can't have a 0x0 destination, use 1x1 instead. */
-        wp_viewport_set_destination(client->wp_viewport, 1, 1);
+
+    if (size_changed || opaque != client->opaque)
+    {
+        if (opaque)
+        {
+            struct wl_region *opaque_region =
+                wl_compositor_create_region(process_wayland.wl_compositor);
+            if (opaque_region)
+            {
+                wl_region_add(opaque_region, 0, 0, width, height);
+                wl_surface_set_opaque_region(client->wl_surface, opaque_region);
+                wl_region_destroy(opaque_region);
+            }
+            else
+            {
+                opaque = FALSE;
+            }
+        }
+        else
+        {
+            wl_surface_set_opaque_region(client->wl_surface, NULL);
+        }
+    }
+
+    client->x = x;
+    client->y = y;
+    client->width = width;
+    client->height = height;
+    client->opaque = opaque;
+    client->has_geometry = TRUE;
+
+    return parent_changed;
 }
 
 /**********************************************************************
@@ -1104,6 +1156,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
     struct wayland_surface *surface;
     HWND hwnd = client->client.hwnd;
     RECT client_rect;
+    BOOL reattached = FALSE;
 
     if (!toplevel)
     {
@@ -1114,6 +1167,8 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         }
 
         client->toplevel = 0;
+        client->parent_wl_surface = NULL;
+        client->has_geometry = FALSE;
         return;
     }
 
@@ -1123,7 +1178,7 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         return;
     }
 
-    if (client->toplevel != toplevel)
+    if (client->toplevel != toplevel || client->parent_wl_surface != surface->wl_surface)
     {
         wayland_client_surface_attach(client, NULL);
 
@@ -1140,14 +1195,18 @@ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND t
         wl_subsurface_set_desync(client->wl_subsurface);
 
         client->toplevel = toplevel;
+        client->parent_wl_surface = surface->wl_surface;
+        reattached = TRUE;
     }
 
     NtUserGetClientRect(hwnd, &client_rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
     NtUserMapWindowPoints(hwnd, toplevel, (POINT *)&client_rect, 2, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI));
 
-    wayland_surface_reconfigure_client(surface, client, &client_rect);
-    /* Commit to apply subsurface positioning. */
-    wl_surface_commit(surface->wl_surface);
+    if (wayland_surface_reconfigure_client(surface, client, &client_rect, reattached))
+    {
+        /* Commit to apply subsurface positioning. */
+        wl_surface_commit(surface->wl_surface);
+    }
 }
 
 static void dummy_buffer_release(void *data, struct wl_buffer *buffer)
@@ -1177,7 +1236,7 @@ void wayland_surface_ensure_contents(struct wayland_surface *surface)
 
     width = surface->window.rect.right - surface->window.rect.left;
     height = surface->window.rect.bottom - surface->window.rect.top;
-    needs_contents = surface->window.visible &&
+    needs_contents = surface->window.visible && width > 0 && height > 0 &&
                      (surface->content_width != width ||
                       surface->content_height != height);
 
@@ -1186,8 +1245,9 @@ void wayland_surface_ensure_contents(struct wayland_surface *surface)
 
     if (!needs_contents) return;
 
-    /* Create a transparent dummy buffer. */
-    dummy_shm_buffer = wayland_shm_buffer_create(width, height, WL_SHM_FORMAT_ARGB8888);
+    /* Create a 1x1 transparent dummy buffer; wp_viewport scales it to the
+     * full surface size without allocating a full-resolution SHM buffer. */
+    dummy_shm_buffer = wayland_shm_buffer_create(1, 1, WL_SHM_FORMAT_ARGB8888);
     if (!dummy_shm_buffer)
     {
         ERR("Failed to create dummy buffer\n");
@@ -1196,12 +1256,14 @@ void wayland_surface_ensure_contents(struct wayland_surface *surface)
     wl_buffer_add_listener(dummy_shm_buffer->wl_buffer, &dummy_buffer_listener,
                            dummy_shm_buffer);
 
-    if (!(damage = NtGdiCreateRectRgn(0, 0, width, height)))
+    if (!(damage = NtGdiCreateRectRgn(0, 0, 1, 1)))
         WARN("Failed to create damage region for dummy buffer\n");
 
     if (wayland_surface_reconfigure(surface))
     {
         wayland_surface_attach_shm(surface, dummy_shm_buffer, damage);
+        surface->content_width = width;
+        surface->content_height = height;
         wl_surface_commit(surface->wl_surface);
     }
     else

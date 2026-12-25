@@ -517,6 +517,24 @@ static UINT pulse_channel_map_to_channel_mask(const pa_channel_map *map)
         }
     }
 
+    /* Use the same bed for the mix format and each sink's contribution
+     * to PhysicalSpeakers. Prefer the largest complete standard layout. */
+    if (map->channels > 8)
+    {
+        static const UINT layouts[] =
+        {
+            KSAUDIO_SPEAKER_7POINT1_SURROUND, KSAUDIO_SPEAKER_7POINT1,
+            KSAUDIO_SPEAKER_5POINT1_SURROUND, KSAUDIO_SPEAKER_5POINT1,
+            KSAUDIO_SPEAKER_QUAD, KSAUDIO_SPEAKER_SURROUND,
+        };
+        unsigned int j;
+
+        for (j = 0; j < ARRAY_SIZE(layouts); ++j)
+            if ((mask & layouts[j]) == layouts[j])
+                return layouts[j];
+        return KSAUDIO_SPEAKER_STEREO;
+    }
+
     return mask;
 }
 
@@ -758,6 +776,13 @@ static void convert_channel_map(const pa_channel_map *pa_map, WAVEFORMATEXTENSIB
     UINT pa_mask = pulse_channel_map_to_channel_mask(pa_map);
 
     TRACE("got mask for PA: 0x%x\n", pa_mask);
+
+    if (pa_map->channels > 8)
+    {
+        fmt->Format.nChannels = __builtin_popcount(pa_mask);
+        fmt->dwChannelMask = pa_mask;
+        return;
+    }
 
     if (pa_map->channels == 1)
     {
@@ -1256,6 +1281,11 @@ static NTSTATUS pulse_create_stream(void *args)
 
     if (params->share == AUDCLNT_SHAREMODE_EXCLUSIVE) {
         params->result = AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED;
+        return STATUS_SUCCESS;
+    }
+
+    if (params->fmt->nChannels > 8 && !(params->flags & AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM)) {
+        params->result = AUDCLNT_E_UNSUPPORTED_FORMAT;
         return STATUS_SUCCESS;
     }
 
@@ -2365,6 +2395,12 @@ static NTSTATUS pulse_release_capture_buffer(void *args)
 static NTSTATUS pulse_is_format_supported(void *args)
 {
     struct is_format_supported_params *params = args;
+
+    /* Ask mmdevapi to offer the mix format as the closest match. */
+    if (params->share == AUDCLNT_SHAREMODE_SHARED && params->fmt_in->nChannels > 8) {
+        params->result = S_FALSE;
+        return STATUS_SUCCESS;
+    }
 
     /* This driver does not support exclusive mode. */
     if (params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)

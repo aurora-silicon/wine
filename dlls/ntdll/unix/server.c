@@ -180,6 +180,24 @@ static DECLSPEC_NORETURN void server_protocol_perror( const char *err )
 
 
 /***********************************************************************
+ *           server_connection_lost
+ *
+ * The server closed this thread's pipes because it terminated the thread.
+ * Inside an uninterrupted section, dying now would leave its mutex locked
+ * forever (and every thread taking it after us hung), so fail the request and
+ * let the caller unwind; the thread dies when it leaves the outermost section.
+ */
+static unsigned int server_connection_lost(void)
+{
+    struct ntdll_thread_data *data = ntdll_get_thread_data();
+
+    if (!data->section_depth) abort_thread( 0 );
+    data->server_gone = TRUE;
+    return STATUS_THREAD_IS_TERMINATING;
+}
+
+
+/***********************************************************************
  *           send_request
  *
  * Send a request to the server.
@@ -239,7 +257,7 @@ static unsigned int send_request( const struct __server_request_info *req )
         }
     }
 
-    if (errno == EPIPE) abort_thread(0);
+    if (errno == EPIPE) return server_connection_lost();
     if (errno == EFAULT) return STATUS_ACCESS_VIOLATION;
     server_protocol_perror( "write" );
 }
@@ -250,7 +268,7 @@ static unsigned int send_request( const struct __server_request_info *req )
  *
  * Read data from the reply buffer; helper for wait_reply.
  */
-static void read_reply_data( void *buffer, size_t size )
+static unsigned int read_reply_data( void *buffer, size_t size )
 {
     int ret;
 
@@ -258,7 +276,7 @@ static void read_reply_data( void *buffer, size_t size )
     {
         if ((ret = read( ntdll_get_thread_data()->reply_fd, buffer, size )) > 0)
         {
-            if (!(size -= ret)) return;
+            if (!(size -= ret)) return STATUS_SUCCESS;
             buffer = (char *)buffer + ret;
             continue;
         }
@@ -268,7 +286,7 @@ static void read_reply_data( void *buffer, size_t size )
         server_protocol_perror("read");
     }
     /* the server closed the connection; time to die... */
-    abort_thread(0);
+    return server_connection_lost();
 }
 
 
@@ -279,9 +297,12 @@ static void read_reply_data( void *buffer, size_t size )
  */
 static inline unsigned int wait_reply( struct __server_request_info *req )
 {
-    read_reply_data( &req->u.reply, sizeof(req->u.reply) );
-    if (req->u.reply.reply_header.reply_size)
-        read_reply_data( req->reply_data, req->u.reply.reply_header.reply_size );
+    unsigned int ret;
+
+    if ((ret = read_reply_data( &req->u.reply, sizeof(req->u.reply) ))) return ret;
+    if (req->u.reply.reply_header.reply_size &&
+        (ret = read_reply_data( req->reply_data, req->u.reply.reply_header.reply_size )))
+        return ret;
     return req->u.reply.reply_header.error;
 }
 
@@ -294,12 +315,21 @@ unsigned int server_call_unlocked( void *req_ptr )
     struct __server_request_info * const req = req_ptr;
     unsigned int ret;
 
-    FTRACE_BLOCK_START("req %s", req->name)
-    TRACE_(client)("%s start\n", req->name); \
-    if (!(ret = send_request( req )))
-        ret = wait_reply( req );
-    TRACE_(client)("%s end\n", req->name);
-    FTRACE_BLOCK_END()
+    if (!ntdll_get_thread_data()->server_gone)
+    {
+        FTRACE_BLOCK_START("req %s", req->name)
+        TRACE_(client)("%s start\n", req->name); \
+        if (!(ret = send_request( req )))
+            ret = wait_reply( req );
+        TRACE_(client)("%s end\n", req->name);
+        FTRACE_BLOCK_END()
+    }
+    if (ntdll_get_thread_data()->server_gone)
+    {
+        /* no reply was read: don't let callers take the request bytes for one */
+        memset( &req->u.reply, 0, sizeof(req->u.reply) );
+        ret = STATUS_THREAD_IS_TERMINATING;
+    }
     return ret;
 }
 
@@ -339,6 +369,8 @@ void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigse
 {
     pthread_sigmask( SIG_BLOCK, &server_block_set, sigset );
     mutex_lock( mutex );
+    /* no TEB yet while the first one is being allocated */
+    if (NtCurrentTeb()) ntdll_get_thread_data()->section_depth++;
 }
 
 
@@ -347,7 +379,11 @@ void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigse
  */
 void server_leave_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset )
 {
+    struct ntdll_thread_data *data = NtCurrentTeb() ? ntdll_get_thread_data() : NULL;
+
+    if (data) data->section_depth--;
     mutex_unlock( mutex );
+    if (data && !data->section_depth && data->server_gone) abort_thread( 0 );
     pthread_sigmask( SIG_SETMASK, sigset, NULL );
 }
 
@@ -824,7 +860,7 @@ unsigned int server_wait( const union select_op *select_op, data_size_t size, UI
     /* A test on Windows 2000 shows that Windows always yields during
        a wait, but a wait that is hit by an event gets a priority
        boost as well.  This seems to model that behavior the closest.  */
-    if (ret == STATUS_TIMEOUT) NtYieldExecution();
+    if (ret == STATUS_TIMEOUT) yield_once();
     return ret;
 }
 

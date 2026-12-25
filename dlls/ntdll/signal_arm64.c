@@ -230,7 +230,7 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 {
     EXCEPTION_REGISTRATION_RECORD *teb_frame = NtCurrentTeb()->Tib.ExceptionList;
     DISPATCHER_CONTEXT_NONVOLREG_ARM64 nonvol_regs;
-    UNWIND_HISTORY_TABLE table;
+    UNWIND_HISTORY_TABLE table = {0};
     DISPATCHER_CONTEXT dispatch;
     CONTEXT context;
     NTSTATUS status;
@@ -690,7 +690,7 @@ BOOLEAN WINAPI RtlIsProcessorFeaturePresent( UINT feature )
  */
 ULONG WINAPI RtlWalkFrameChain( void **buffer, ULONG count, ULONG flags )
 {
-    UNWIND_HISTORY_TABLE table;
+    UNWIND_HISTORY_TABLE table = {0};
     RUNTIME_FUNCTION *func;
     PEXCEPTION_ROUTINE handler;
     ULONG_PTR pc, frame, base;

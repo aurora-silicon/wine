@@ -103,10 +103,153 @@ struct module_exception_dir_table DECLSPEC_ALLOCATE(".mrdata") exception_dir_tab
 C_ASSERT( sizeof(struct module_exception_dir_entry) == 0x18 );
 C_ASSERT( offsetof(struct module_exception_dir_table, entries) == 0x10 );
 
+#define UNWIND_CACHE_SIZE 512
+#define UNWIND_CACHE_MASK (UNWIND_CACHE_SIZE - 1)
+
+struct unwind_cache_slot
+{
+    ULONG     seq;      /* odd = writer active; even = stable */
+    ULONG     gen;      /* matches unwind_cache_gen | is_arm64 */
+    ULONG_PTR begin_va;
+    ULONG_PTR end_va;
+    ULONG_PTR base;
+    void     *func;     /* RUNTIME_FUNCTION* or ARM64_RUNTIME_FUNCTION* */
+};
+
+static struct unwind_cache_slot unwind_cache[UNWIND_CACHE_SIZE];
+/* Always even; bit 0 in slot->gen distinguishes ARM64EC vs x64 entries. */
+static ULONG unwind_cache_gen = 2;
+
+struct module_pdata_entry
+{
+    ULONG_PTR base;
+    ULONG_PTR end;
+    void     *x64_pdata;
+    ULONG     x64_size;
+#ifdef __arm64ec__
+    void     *ec_pdata;
+    ULONG     ec_size;
+#endif
+};
+
+static struct module_pdata_entry module_pdata_entries[MAX_MODULE_EXCEPTION_DIR_ENTRIES];
+static ULONG module_pdata_count;
+static ULONG module_pdata_seq; /* odd = writer active under dynamic_unwind_section; even = stable */
+
+static inline void unwind_cache_invalidate( void )
+{
+    __atomic_fetch_add( &unwind_cache_gen, 2, __ATOMIC_RELEASE );
+}
+
+static inline unsigned int unwind_cache_index( ULONG_PTR pc )
+{
+    return (unsigned int)(((pc >> 4) ^ (pc >> 13)) & UNWIND_CACHE_MASK);
+}
+
+static inline void *unwind_cache_lookup( ULONG_PTR pc, ULONG_PTR *base,
+                                         ULONG gen, BOOL is_arm64 )
+{
+    struct unwind_cache_slot *slot = &unwind_cache[unwind_cache_index( pc )];
+    ULONG expected_gen = gen | (is_arm64 ? 1u : 0u);
+    ULONG s1 = __atomic_load_n( &slot->seq, __ATOMIC_ACQUIRE );
+
+    if (!(s1 & 1) &&
+        __atomic_load_n( &slot->gen, __ATOMIC_RELAXED ) == expected_gen)
+    {
+        ULONG_PTR begin_va = __atomic_load_n( &slot->begin_va, __ATOMIC_RELAXED );
+        ULONG_PTR end_va   = __atomic_load_n( &slot->end_va, __ATOMIC_RELAXED );
+
+        if (pc >= begin_va && pc < end_va)
+        {
+            ULONG_PTR b = __atomic_load_n( &slot->base, __ATOMIC_RELAXED );
+            void *f     = __atomic_load_n( &slot->func, __ATOMIC_RELAXED );
+
+            __atomic_thread_fence( __ATOMIC_ACQUIRE );
+            if (__atomic_load_n( &slot->seq, __ATOMIC_RELAXED ) == s1 &&
+                __atomic_load_n( &unwind_cache_gen, __ATOMIC_RELAXED ) == gen)
+            {
+                *base = b;
+                return f;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void unwind_cache_insert( ULONG_PTR pc, ULONG_PTR begin_va, ULONG_PTR end_va,
+                                 ULONG_PTR base, void *func, ULONG gen, BOOL is_arm64 )
+{
+    struct unwind_cache_slot *slot = &unwind_cache[unwind_cache_index( pc )];
+    ULONG s1 = __atomic_load_n( &slot->seq, __ATOMIC_RELAXED );
+
+    if (s1 & 1) return;
+    if (!__atomic_compare_exchange_n( &slot->seq, &s1, s1 + 1, FALSE,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+        return;
+
+    __atomic_thread_fence( __ATOMIC_RELEASE );
+    __atomic_store_n( &slot->gen, gen | (is_arm64 ? 1u : 0u), __ATOMIC_RELAXED );
+    __atomic_store_n( &slot->begin_va, begin_va, __ATOMIC_RELAXED );
+    __atomic_store_n( &slot->end_va, end_va, __ATOMIC_RELAXED );
+    __atomic_store_n( &slot->base, base, __ATOMIC_RELAXED );
+    __atomic_store_n( &slot->func, func, __ATOMIC_RELAXED );
+    __atomic_store_n( &slot->seq, s1 + 2, __ATOMIC_RELEASE );
+}
+
+static BOOL lookup_module_pdata_fast( ULONG_PTR pc, BOOL is_arm64, ULONG_PTR *base,
+                                      void **pdata_out, ULONG *len )
+{
+    ULONG s1 = __atomic_load_n( &module_pdata_seq, __ATOMIC_ACQUIRE );
+    ULONG count;
+    int min, max;
+
+    if (s1 & 1) return FALSE;
+    count = __atomic_load_n( &module_pdata_count, __ATOMIC_RELAXED );
+    if (!count || count > MAX_MODULE_EXCEPTION_DIR_ENTRIES) return FALSE;
+
+    min = 0;
+    max = (int)count - 1;
+    while (min <= max)
+    {
+        int pos = (min + max) / 2;
+        ULONG_PTR b = __atomic_load_n( &module_pdata_entries[pos].base, __ATOMIC_RELAXED );
+        ULONG_PTR e = __atomic_load_n( &module_pdata_entries[pos].end, __ATOMIC_RELAXED );
+
+        if (pc < b) max = pos - 1;
+        else if (pc >= e) min = pos + 1;
+        else
+        {
+            void *p;
+            ULONG sz;
+#ifdef __arm64ec__
+            if (is_arm64)
+            {
+                p  = __atomic_load_n( &module_pdata_entries[pos].ec_pdata, __ATOMIC_RELAXED );
+                sz = __atomic_load_n( &module_pdata_entries[pos].ec_size, __ATOMIC_RELAXED );
+            }
+            else
+#endif
+            {
+                p  = __atomic_load_n( &module_pdata_entries[pos].x64_pdata, __ATOMIC_RELAXED );
+                sz = __atomic_load_n( &module_pdata_entries[pos].x64_size, __ATOMIC_RELAXED );
+            }
+            __atomic_thread_fence( __ATOMIC_ACQUIRE );
+            if (__atomic_load_n( &module_pdata_seq, __ATOMIC_RELAXED ) != s1)
+                return FALSE;
+            *base = b;
+            *pdata_out = p;
+            *len = sz;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 void register_module_exception_directory( void *module )
 {
     SIZE_T size = sizeof(exception_dir_table);
     struct module_exception_dir_entry e;
+    struct module_pdata_entry pe;
     void *addr = &exception_dir_table;
     IMAGE_NT_HEADERS *nt;
     ULONG old_prot;
@@ -119,30 +262,73 @@ void register_module_exception_directory( void *module )
 
     TRACE( "dll %#Ix-%#Ix, dir %p.\n", e.dllbase, e.dllbase + e.size_of_image, e.exception_dir );
 
-    RtlEnterCriticalSection( &dynamic_unwind_section );
-
-    if (exception_dir_table.count == MAX_MODULE_EXCEPTION_DIR_ENTRIES) goto done;
-
-    NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &old_prot );
-    /* First entry is reserved for ntdll regardless of base address order. */
-    if (exception_dir_table.count <= 2)
+    pe.base      = (ULONG_PTR)module;
+    pe.end       = (ULONG_PTR)module + e.size_of_image;
+    pe.x64_pdata = e.exception_dir;
+    pe.x64_size  = e.exception_dir_size;
+#ifdef __arm64ec__
     {
-        MEMORY_BASIC_INFORMATION mbi;
-
-        NtQueryVirtualMemory( GetCurrentProcess(), LdrInitializeThunk, MemoryBasicInformation, &mbi, sizeof(mbi), NULL );
-        if (module == mbi.AllocationBase)
+        IMAGE_ARM64EC_METADATA *metadata = arm64ec_get_module_metadata( module );
+        if (metadata && metadata->ExtraRFETable && metadata->ExtraRFETableSize)
         {
-            exception_dir_table.entries[0] = e;
-            goto done;
+            pe.ec_pdata = (void *)((ULONG_PTR)module + metadata->ExtraRFETable);
+            pe.ec_size  = metadata->ExtraRFETableSize;
+        }
+        else
+        {
+            pe.ec_pdata = NULL;
+            pe.ec_size  = 0;
         }
     }
-    for (i = 1; i < exception_dir_table.count; ++i)
-        if ((ULONG_PTR)module < exception_dir_table.entries[i].dllbase) break;
-    memmove( &exception_dir_table.entries[i + 1], &exception_dir_table.entries[i],
-             sizeof(*exception_dir_table.entries) * (exception_dir_table.count - i) );
-    exception_dir_table.entries[i] = e;
-    ++exception_dir_table.count;
-done:
+#endif
+
+    RtlEnterCriticalSection( &dynamic_unwind_section );
+
+    if (exception_dir_table.count < MAX_MODULE_EXCEPTION_DIR_ENTRIES)
+    {
+        NtProtectVirtualMemory( NtCurrentProcess(), &addr, &size, PAGE_READWRITE, &old_prot );
+        /* First entry is reserved for ntdll regardless of base address order. */
+        if (exception_dir_table.count <= 2)
+        {
+            MEMORY_BASIC_INFORMATION mbi;
+
+            NtQueryVirtualMemory( GetCurrentProcess(), LdrInitializeThunk, MemoryBasicInformation, &mbi, sizeof(mbi), NULL );
+            if (module == mbi.AllocationBase)
+            {
+                exception_dir_table.entries[0] = e;
+                goto update_cache;
+            }
+        }
+        for (i = 1; i < exception_dir_table.count; ++i)
+            if ((ULONG_PTR)module < exception_dir_table.entries[i].dllbase) break;
+        memmove( &exception_dir_table.entries[i + 1], &exception_dir_table.entries[i],
+                 sizeof(*exception_dir_table.entries) * (exception_dir_table.count - i) );
+        exception_dir_table.entries[i] = e;
+        ++exception_dir_table.count;
+    }
+
+update_cache:
+    {
+        ULONG s = __atomic_load_n( &module_pdata_seq, __ATOMIC_RELAXED );
+        __atomic_store_n( &module_pdata_seq, s + 1, __ATOMIC_RELAXED );
+        __atomic_thread_fence( __ATOMIC_RELEASE );
+
+        for (i = 0; i < module_pdata_count; ++i)
+            if (pe.base <= module_pdata_entries[i].base) break;
+        if (i < module_pdata_count && module_pdata_entries[i].base == pe.base)
+        {
+            module_pdata_entries[i] = pe;
+        }
+        else if (module_pdata_count < MAX_MODULE_EXCEPTION_DIR_ENTRIES)
+        {
+            memmove( &module_pdata_entries[i + 1], &module_pdata_entries[i],
+                     sizeof(*module_pdata_entries) * (module_pdata_count - i) );
+            module_pdata_entries[i] = pe;
+            ++module_pdata_count;
+        }
+        __atomic_store_n( &module_pdata_seq, s + 2, __ATOMIC_RELEASE );
+    }
+    unwind_cache_invalidate();
     RtlLeaveCriticalSection( &dynamic_unwind_section );
 }
 
@@ -165,14 +351,35 @@ void unregister_module_exception_directory( void *module )
             break;
         }
     }
+    for (i = 0; i < module_pdata_count; ++i)
+    {
+        if ((ULONG_PTR)module == module_pdata_entries[i].base)
+        {
+            ULONG s = __atomic_load_n( &module_pdata_seq, __ATOMIC_RELAXED );
+            __atomic_store_n( &module_pdata_seq, s + 1, __ATOMIC_RELAXED );
+            __atomic_thread_fence( __ATOMIC_RELEASE );
+            memmove( &module_pdata_entries[i], &module_pdata_entries[i + 1],
+                     sizeof(*module_pdata_entries) * (module_pdata_count - i - 1) );
+            --module_pdata_count;
+            __atomic_store_n( &module_pdata_seq, s + 2, __ATOMIC_RELEASE );
+            break;
+        }
+    }
+    unwind_cache_invalidate();
     RtlLeaveCriticalSection( &dynamic_unwind_section );
 }
 
-static RUNTIME_FUNCTION *lookup_dynamic_function_table( ULONG_PTR pc, ULONG_PTR *base, ULONG *count )
+static RUNTIME_FUNCTION *lookup_dynamic_function_table( ULONG_PTR pc, ULONG_PTR *base,
+                                                        ULONG *count, BOOL *is_callback,
+                                                        ULONG_PTR *clamp_begin, ULONG_PTR *clamp_end )
 {
     struct dynamic_unwind_entry *entry;
     RUNTIME_FUNCTION *ret = NULL;
+    ULONG_PTR safe_min = 0, safe_max = ~(ULONG_PTR)0;
 
+    *is_callback = FALSE;
+    *clamp_begin = 0;
+    *clamp_end = 0;
     RtlEnterCriticalSection( &dynamic_unwind_section );
     LIST_FOR_EACH_ENTRY( entry, &dynamic_unwind_list, struct dynamic_unwind_entry, entry )
     {
@@ -181,16 +388,45 @@ static RUNTIME_FUNCTION *lookup_dynamic_function_table( ULONG_PTR pc, ULONG_PTR 
             *base = entry->base;
             if (entry->callback)
             {
+                *is_callback = TRUE;
                 ret = entry->callback( pc, entry->context );
                 *count = 1;
             }
             else
             {
+                ULONG i;
                 ret = entry->table;
                 *count = entry->count;
+                if (entry->base > safe_min) safe_min = entry->base;
+                if (entry->end < safe_max) safe_max = entry->end;
+                for (i = 0; i < module_pdata_count; i++)
+                {
+                    if (module_pdata_entries[i].end <= pc)
+                    {
+                        if (module_pdata_entries[i].end > safe_min)
+                            safe_min = module_pdata_entries[i].end;
+                    }
+                    else if (module_pdata_entries[i].base > pc)
+                    {
+                        if (module_pdata_entries[i].base < safe_max)
+                            safe_max = module_pdata_entries[i].base;
+                        break;
+                    }
+                }
+                if (module_pdata_count >= MAX_MODULE_EXCEPTION_DIR_ENTRIES)
+                {
+                    safe_min = 0;
+                    safe_max = 0;
+                }
+                *clamp_begin = safe_min;
+                *clamp_end = safe_max;
             }
             break;
         }
+        if (entry->end <= pc && entry->end > safe_min)
+            safe_min = entry->end;
+        if (entry->base > pc && entry->base < safe_max)
+            safe_max = entry->base;
     }
     RtlLeaveCriticalSection( &dynamic_unwind_section );
     return ret;
@@ -228,6 +464,7 @@ BOOLEAN CDECL RtlInstallFunctionTableCallback( ULONG_PTR table, ULONG_PTR base, 
 
     RtlEnterCriticalSection( &dynamic_unwind_section );
     list_add_tail( &dynamic_unwind_list, &entry->entry );
+    unwind_cache_invalidate();
     RtlLeaveCriticalSection( &dynamic_unwind_section );
 
     return TRUE;
@@ -258,6 +495,7 @@ NTSTATUS WINAPI RtlAddGrowableFunctionTable( void **table, RUNTIME_FUNCTION *fun
 
     RtlEnterCriticalSection( &dynamic_unwind_section );
     list_add_tail( &dynamic_unwind_list, &entry->entry );
+    unwind_cache_invalidate();
     RtlLeaveCriticalSection( &dynamic_unwind_section );
 
     *table = entry;
@@ -281,7 +519,10 @@ void WINAPI RtlGrowFunctionTable( void *table, DWORD count )
         if (entry == table)
         {
             if (count > entry->count && count <= entry->max_count)
+            {
                 entry->count = count;
+                unwind_cache_invalidate();
+            }
             break;
         }
     }
@@ -305,6 +546,7 @@ void WINAPI RtlDeleteGrowableFunctionTable( void *table )
         {
             to_free = entry;
             list_remove( &entry->entry );
+            unwind_cache_invalidate();
             break;
         }
     }
@@ -330,6 +572,7 @@ BOOLEAN CDECL RtlDeleteFunctionTable( RUNTIME_FUNCTION *table )
         {
             to_free = entry;
             list_remove( &entry->entry );
+            unwind_cache_invalidate();
             break;
         }
     }
@@ -397,6 +640,15 @@ PRUNTIME_FUNCTION WINAPI RtlLookupFunctionTable( ULONG_PTR pc, ULONG_PTR *base, 
     ULONG_PTR dllbase = 0;
     PRUNTIME_FUNCTION func = NULL;
     BOOL exception_table_valid;
+    void *pdata;
+
+#ifdef __arm64ec__
+    if (lookup_module_pdata_fast( pc, RtlIsEcCode( pc ), base, &pdata, len ))
+        return (PRUNTIME_FUNCTION)pdata;
+#else
+    if (lookup_module_pdata_fast( pc, FALSE, base, &pdata, len ))
+        return (PRUNTIME_FUNCTION)pdata;
+#endif
 
     if ((exception_table_valid = search_exception_dir_table( pc, &dllbase, &func, len )) && !dllbase) return NULL;
     if (!exception_table_valid)
@@ -900,7 +1152,8 @@ static void *unwind_full_data( ULONG_PTR base, ULONG_PTR pc, ARM64_RUNTIME_FUNCT
 }
 
 static ARM64_RUNTIME_FUNCTION *find_function_info_arm64( ULONG_PTR pc, ULONG_PTR base,
-                                                         ARM64_RUNTIME_FUNCTION *func, ULONG count )
+                                                         ARM64_RUNTIME_FUNCTION *func, ULONG count,
+                                                         ULONG_PTR *begin_va, ULONG_PTR *end_va )
 {
     int min = 0;
     int max = count - 1;
@@ -914,7 +1167,13 @@ static ARM64_RUNTIME_FUNCTION *find_function_info_arm64( ULONG_PTR pc, ULONG_PTR
         {
             ULONG len = func[pos].Flag ? func[pos].FunctionLength :
                 ((IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY_XDATA *)(base + func[pos].UnwindData))->FunctionLength;
-            if (pc < start + 4 * len) return func + pos;
+            ULONG_PTR end = start + 4 * len;
+            if (pc < end)
+            {
+                *begin_va = start;
+                *end_va = end;
+                return func + pos;
+            }
             min = pos + 1;
         }
         else max = pos - 1;
@@ -1081,17 +1340,38 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
 PARM64_RUNTIME_FUNCTION WINAPI RtlLookupFunctionEntry( ULONG_PTR pc, ULONG_PTR *base,
                                                        UNWIND_HISTORY_TABLE *table )
 {
-    ARM64_RUNTIME_FUNCTION *func;
-    ULONG_PTR dynbase;
-    ULONG size;
+    ARM64_RUNTIME_FUNCTION *func, *ret;
+    ULONG_PTR dynbase, begin_va, end_va, clamp_begin, clamp_end;
+    ULONG size, gen;
+    BOOL is_callback;
+
+    gen = __atomic_load_n( &unwind_cache_gen, __ATOMIC_ACQUIRE );
+    if ((ret = unwind_cache_lookup( pc, base, gen, TRUE )))
+        return ret;
 
     if ((func = (ARM64_RUNTIME_FUNCTION *)RtlLookupFunctionTable( pc, base, &size )))
-        return find_function_info_arm64( pc, *base, func, size / sizeof(*func));
-
-    if ((func = (ARM64_RUNTIME_FUNCTION *)lookup_dynamic_function_table( pc, &dynbase, &size )))
     {
-        ARM64_RUNTIME_FUNCTION *ret = find_function_info_arm64( pc, dynbase, func, size );
-        if (ret) *base = dynbase;
+        ret = find_function_info_arm64( pc, *base, func, size / sizeof(*func), &begin_va, &end_va );
+        if (ret)
+            unwind_cache_insert( pc, begin_va, end_va, *base, ret, gen, TRUE );
+        return ret;
+    }
+
+    if ((func = (ARM64_RUNTIME_FUNCTION *)lookup_dynamic_function_table( pc, &dynbase, &size, &is_callback,
+                                                                         &clamp_begin, &clamp_end )))
+    {
+        ret = find_function_info_arm64( pc, dynbase, func, size, &begin_va, &end_va );
+        if (ret)
+        {
+            *base = dynbase;
+            if (!is_callback)
+            {
+                if (begin_va < clamp_begin) begin_va = clamp_begin;
+                if (end_va > clamp_end) end_va = clamp_end;
+                if (begin_va < end_va && pc >= begin_va && pc < end_va)
+                    unwind_cache_insert( pc, begin_va, end_va, dynbase, ret, gen, TRUE );
+            }
+        }
         return ret;
     }
 
@@ -1617,7 +1897,8 @@ static void *unwind_full_data( ULONG_PTR base, ULONG_PTR pc, RUNTIME_FUNCTION *f
 }
 
 static RUNTIME_FUNCTION *find_function_info( ULONG_PTR pc, ULONG_PTR base,
-                                             RUNTIME_FUNCTION *func, ULONG count )
+                                             RUNTIME_FUNCTION *func, ULONG count,
+                                             ULONG_PTR *begin_va, ULONG_PTR *end_va )
 {
     int min = 0;
     int max = count - 1;
@@ -1630,8 +1911,13 @@ static RUNTIME_FUNCTION *find_function_info( ULONG_PTR pc, ULONG_PTR base,
         if (pc >= start)
         {
             struct unwind_info *info = (struct unwind_info *)(base + func[pos].UnwindData);
-            if (pc < start + 2 * (func[pos].Flag ? func[pos].FunctionLength : info->function_length))
+            ULONG_PTR end = start + 2 * (func[pos].Flag ? func[pos].FunctionLength : info->function_length);
+            if (pc < end)
+            {
+                *begin_va = start;
+                *end_va = end;
                 return func + pos;
+            }
             min = pos + 1;
         }
         else max = pos - 1;
@@ -1773,17 +2059,38 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
 PRUNTIME_FUNCTION WINAPI RtlLookupFunctionEntry( ULONG_PTR pc, ULONG_PTR *base,
                                                  UNWIND_HISTORY_TABLE *table )
 {
-    RUNTIME_FUNCTION *func;
-    ULONG_PTR dynbase;
-    ULONG size;
+    RUNTIME_FUNCTION *func, *ret;
+    ULONG_PTR dynbase, begin_va, end_va, clamp_begin, clamp_end;
+    ULONG size, gen;
+    BOOL is_callback;
+
+    gen = __atomic_load_n( &unwind_cache_gen, __ATOMIC_ACQUIRE );
+    if ((ret = unwind_cache_lookup( pc, base, gen, FALSE )))
+        return ret;
 
     if ((func = RtlLookupFunctionTable( pc, base, &size )))
-        return find_function_info( pc, *base, func, size / sizeof(*func));
-
-    if ((func = lookup_dynamic_function_table( pc, &dynbase, &size )))
     {
-        RUNTIME_FUNCTION *ret = find_function_info( pc, dynbase, func, size );
-        if (ret) *base = dynbase;
+        ret = find_function_info( pc, *base, func, size / sizeof(*func), &begin_va, &end_va );
+        if (ret)
+            unwind_cache_insert( pc, begin_va, end_va, *base, ret, gen, FALSE );
+        return ret;
+    }
+
+    if ((func = lookup_dynamic_function_table( pc, &dynbase, &size, &is_callback,
+                                               &clamp_begin, &clamp_end )))
+    {
+        ret = find_function_info( pc, dynbase, func, size, &begin_va, &end_va );
+        if (ret)
+        {
+            *base = dynbase;
+            if (!is_callback)
+            {
+                if (begin_va < clamp_begin) begin_va = clamp_begin;
+                if (end_va > clamp_end) end_va = clamp_end;
+                if (begin_va < end_va && pc >= begin_va && pc < end_va)
+                    unwind_cache_insert( pc, begin_va, end_va, dynbase, ret, gen, FALSE );
+            }
+        }
         return ret;
     }
 
@@ -2174,7 +2481,8 @@ static void interpret_epilog( BYTE *pc, CONTEXT *context, KNONVOLATILE_CONTEXT_P
 }
 
 static RUNTIME_FUNCTION *find_function_info( ULONG_PTR pc, ULONG_PTR base,
-                                             RUNTIME_FUNCTION *func, ULONG count )
+                                             RUNTIME_FUNCTION *func, ULONG count,
+                                             ULONG_PTR *begin_va, ULONG_PTR *end_va )
 {
     int min = 0;
     int max = count - 1;
@@ -2186,6 +2494,8 @@ static RUNTIME_FUNCTION *find_function_info( ULONG_PTR pc, ULONG_PTR base,
         else if (pc >= base + func[pos].EndAddress) min = pos + 1;
         else
         {
+            *begin_va = base + func[pos].BeginAddress;
+            *end_va   = base + func[pos].EndAddress;
             func += pos;
             while (func->UnwindData & 1)  /* follow chained entry */
                 func = (RUNTIME_FUNCTION *)(base + (func->UnwindData & ~1));
@@ -2468,22 +2778,43 @@ EXCEPTION_DISPOSITION WINAPI __C_specific_handler( EXCEPTION_RECORD *rec, void *
 PRUNTIME_FUNCTION WINAPI RtlLookupFunctionEntry( ULONG_PTR pc, ULONG_PTR *base,
                                                  UNWIND_HISTORY_TABLE *table )
 {
-    RUNTIME_FUNCTION *func;
-    ULONG_PTR dynbase;
-    ULONG size;
+    RUNTIME_FUNCTION *func, *ret;
+    ULONG_PTR dynbase, begin_va, end_va, clamp_begin, clamp_end;
+    ULONG size, gen;
+    BOOL is_callback;
 
 #ifdef __arm64ec__
     if (RtlIsEcCode( pc ))
         return (RUNTIME_FUNCTION *)RtlLookupFunctionEntry_arm64( pc, base, table );
 #endif
 
-    if ((func = RtlLookupFunctionTable( pc, base, &size )))
-        return find_function_info( pc, *base, func, size / sizeof(*func));
+    gen = __atomic_load_n( &unwind_cache_gen, __ATOMIC_ACQUIRE );
+    if ((ret = unwind_cache_lookup( pc, base, gen, FALSE )))
+        return ret;
 
-    if ((func = lookup_dynamic_function_table( pc, &dynbase, &size )))
+    if ((func = RtlLookupFunctionTable( pc, base, &size )))
     {
-        RUNTIME_FUNCTION *ret = find_function_info( pc, dynbase, func, size );
-        if (ret) *base = dynbase;
+        ret = find_function_info( pc, *base, func, size / sizeof(*func), &begin_va, &end_va );
+        if (ret)
+            unwind_cache_insert( pc, begin_va, end_va, *base, ret, gen, FALSE );
+        return ret;
+    }
+
+    if ((func = lookup_dynamic_function_table( pc, &dynbase, &size, &is_callback,
+                                               &clamp_begin, &clamp_end )))
+    {
+        ret = find_function_info( pc, dynbase, func, size, &begin_va, &end_va );
+        if (ret)
+        {
+            *base = dynbase;
+            if (!is_callback)
+            {
+                if (begin_va < clamp_begin) begin_va = clamp_begin;
+                if (end_va > clamp_end) end_va = clamp_end;
+                if (begin_va < end_va && pc >= begin_va && pc < end_va)
+                    unwind_cache_insert( pc, begin_va, end_va, dynbase, ret, gen, FALSE );
+            }
+        }
         return ret;
     }
 

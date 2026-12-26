@@ -1346,43 +1346,95 @@ static BOOL sysfs_count_list_elements(const char *filename, unsigned int *result
     return TRUE;
 }
 
+static BOOL set_performance_core_bit(unsigned int cpu)
+{
+    if (cpu / 32 >= performance_cores_capacity)
+    {
+        unsigned int new_cap = performance_cores_capacity ? performance_cores_capacity * 2 : 16;
+        ULONG *p;
+
+        while (cpu / 32 >= new_cap) new_cap *= 2;
+        p = realloc(performance_cores, new_cap * sizeof(ULONG));
+        if (!p) return FALSE;
+        memset(p + performance_cores_capacity, 0,
+               (new_cap - performance_cores_capacity) * sizeof(ULONG));
+        performance_cores = p;
+        performance_cores_capacity = new_cap;
+    }
+    performance_cores[cpu / 32] |= 1u << (cpu % 32);
+    return TRUE;
+}
+
 static void fill_performance_core_info(void)
 {
     FILE *fpcore_list;
     unsigned int beg, end, i;
     char op = ',';
-    ULONG *p;
 
     if (performance_cores_capacity) return;
 
     fpcore_list = fopen("/sys/devices/cpu_core/cpus", "r");
-    if (!fpcore_list) return;
-
-    performance_cores = calloc(16, sizeof(ULONG));
-    if (!performance_cores) goto done;
-    performance_cores_capacity = 16;
-
-    while (!feof(fpcore_list) && op == ',')
+    if (fpcore_list)
     {
-        if (!fscanf(fpcore_list, "%u %c ", &beg, &op)) break;
-        if (op == '-') fscanf(fpcore_list, "%u %c ", &end, &op);
-        else end = beg;
+        performance_cores = calloc(16, sizeof(ULONG));
+        if (!performance_cores) goto done;
+        performance_cores_capacity = 16;
 
-        for(i = beg; i <= end; i++)
+        while (!feof(fpcore_list) && op == ',')
         {
-            if (i / 32 >= performance_cores_capacity)
+            if (!fscanf(fpcore_list, "%u %c ", &beg, &op)) break;
+            if (op == '-') fscanf(fpcore_list, "%u %c ", &end, &op);
+            else end = beg;
+
+            for (i = beg; i <= end; i++)
             {
-                p = realloc(performance_cores, performance_cores_capacity * 2 * sizeof(ULONG));
-                if (!p) goto done;
-                memset(p + performance_cores_capacity, 0, performance_cores_capacity * sizeof(ULONG));
-                performance_cores = p;
-                performance_cores_capacity *= 2;
+                if (!set_performance_core_bit(i)) goto done;
             }
-            performance_cores[i / 32] |= 1 << (i % 32);
         }
-    }
 done:
-    fclose(fpcore_list);
+        fclose(fpcore_list);
+        return;
+    }
+
+#ifdef _SC_NPROCESSORS_CONF
+    {
+        long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+        unsigned int *caps, found = 0, min_cap = ~0u, max_cap = 0;
+
+        if (ncpus < 2) return;
+        if (ncpus > 1024) ncpus = 1024;
+        caps = calloc((size_t)ncpus, sizeof(*caps));
+        if (!caps) return;
+
+        for (i = 0; i < (unsigned int)ncpus; i++)
+        {
+            char path[64];
+            FILE *f;
+            unsigned int cap = 0;
+
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpu_capacity", i);
+            f = fopen(path, "r");
+            if (!f) continue;
+            if (fscanf(f, "%u", &cap) == 1 && cap > 0)
+            {
+                caps[i] = cap;
+                if (cap < min_cap) min_cap = cap;
+                if (cap > max_cap) max_cap = cap;
+                found++;
+            }
+            fclose(f);
+        }
+
+        if (found >= 2 && max_cap > min_cap)
+        {
+            for (i = 0; i < (unsigned int)ncpus; i++)
+            {
+                if (caps[i] == max_cap && !set_performance_core_bit(i)) break;
+            }
+        }
+        free(caps);
+    }
+#endif
 }
 
 /* for 'data', max_len is the array count. for 'dataex', max_len is in bytes */

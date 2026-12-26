@@ -1757,8 +1757,10 @@ static void set_process_affinity( struct process *process, affinity_t affinity )
 DECL_HANDLER(set_process_info)
 {
     struct process *process;
+    unsigned int access = (req->mask == SET_PROCESS_INFO_AFFINITY) ? PROCESS_SET_LIMITED_INFORMATION
+                                                                   : PROCESS_SET_INFORMATION;
 
-    if ((process = get_process_from_handle( req->handle, PROCESS_SET_INFORMATION )))
+    if ((process = get_process_from_handle( req->handle, access )))
     {
         if (req->mask & SET_PROCESS_INFO_PRIORITY) set_process_priority( process, req->priority );
         if (req->mask & SET_PROCESS_INFO_BASE_PRIORITY) set_process_base_priority( process, req->base_priority );

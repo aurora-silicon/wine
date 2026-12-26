@@ -1979,8 +1979,9 @@ DECL_HANDLER(get_thread_times)
 DECL_HANDLER(set_thread_info)
 {
     struct thread *thread;
-    unsigned int access = (req->mask == SET_THREAD_INFO_DESCRIPTION) ? THREAD_SET_LIMITED_INFORMATION
-                                                                     : THREAD_SET_INFORMATION;
+    unsigned int access = (req->mask == SET_THREAD_INFO_DESCRIPTION ||
+                           req->mask == SET_THREAD_INFO_AFFINITY) ? THREAD_SET_LIMITED_INFORMATION
+                                                                  : THREAD_SET_INFORMATION;
 
     if ((thread = get_thread_from_handle( req->handle, access )))
     {

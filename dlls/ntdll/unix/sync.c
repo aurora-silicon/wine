@@ -548,11 +548,31 @@ struct inproc_sync
     unsigned short closed;    /* fd has been closed but sync is still referenced */
 };
 
-#define INPROC_SYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct inproc_sync))
-#define INPROC_SYNC_CACHE_ENTRIES     128
+struct inproc_sync_slot
+{
+    struct inproc_sync sync;
+}
+#ifdef __aarch64__
+__attribute__((aligned(128)))
+#else
+__attribute__((aligned(64)))
+#endif
+;
 
-static struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
-static struct inproc_sync inproc_sync_cache_initial_block[INPROC_SYNC_CACHE_BLOCK_SIZE];
+#ifdef __aarch64__
+C_ASSERT( sizeof(struct inproc_sync_slot) == 128 );
+#else
+C_ASSERT( sizeof(struct inproc_sync_slot) == 64 );
+#endif
+
+/* Preserve the full 524,288-handle addressable range while placing each cached
+ * sync object on its own cache line so concurrent refcount updates on adjacent
+ * handles do not false-share; extra 64 KB blocks are lazily demand-mapped. */
+#define INPROC_SYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct inproc_sync_slot))
+#define INPROC_SYNC_CACHE_ENTRIES     (524288 / INPROC_SYNC_CACHE_BLOCK_SIZE)
+
+static struct inproc_sync_slot *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
+static struct inproc_sync_slot inproc_sync_cache_initial_block[INPROC_SYNC_CACHE_BLOCK_SIZE];
 
 static inline unsigned int inproc_sync_handle_to_index( HANDLE handle, unsigned int *entry )
 {
@@ -585,14 +605,14 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync 
         if (!entry) __atomic_store_n( &inproc_sync_cache[0], inproc_sync_cache_initial_block, __ATOMIC_RELEASE );
         else
         {
-            static const size_t size = INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(struct inproc_sync);
+            static const size_t size = INPROC_SYNC_CACHE_BLOCK_SIZE * sizeof(struct inproc_sync_slot);
             void *ptr = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
             if (ptr == MAP_FAILED) return sync;
             __atomic_store_n( &inproc_sync_cache[entry], ptr, __ATOMIC_RELEASE );
         }
     }
 
-    cache = &inproc_sync_cache[entry][idx];
+    cache = &inproc_sync_cache[entry][idx].sync;
 
     if (__atomic_load_n( &cache->refcount, __ATOMIC_ACQUIRE ))
     {
@@ -647,13 +667,14 @@ static void release_inproc_sync( struct inproc_sync *sync )
 static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
 {
     unsigned int entry, idx = inproc_sync_handle_to_index( handle, &entry );
-    struct inproc_sync *block, *cache;
+    struct inproc_sync_slot *block;
+    struct inproc_sync *cache;
 
     if (entry >= INPROC_SYNC_CACHE_ENTRIES ||
         !(block = __atomic_load_n( &inproc_sync_cache[entry], __ATOMIC_ACQUIRE )))
         return NULL;
 
-    cache = &block[idx];
+    cache = &block[idx].sync;
 
     /* this load needs acquire semantics [paired with the store in
      * cache_inproc_sync()] */
@@ -930,16 +951,28 @@ int get_inproc_alert_fd(void)
     return fd;
 }
 
-static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
-                             BOOLEAN alertable, const LARGE_INTEGER *timeout )
+static NTSTATUS inproc_wait_single( HANDLE handle, BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    struct inproc_sync stack, *sync;
+    int obj, alert_fd = 0;
+    NTSTATUS ret;
+
+    if ((ret = get_inproc_sync( handle, INPROC_SYNC_UNKNOWN, SYNCHRONIZE, &stack, &sync )))
+        return ret;
+
+    obj = sync->fd;
+    if (alertable) alert_fd = get_inproc_alert_fd();
+    ret = linux_wait_objs( inproc_device_fd, 1, &obj, WaitAny, alert_fd, timeout );
+    release_inproc_sync( sync );
+    return ret;
+}
+
+static NTSTATUS __attribute__((noinline)) inproc_wait_multi( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                                                             BOOLEAN alertable, const LARGE_INTEGER *timeout )
 {
     struct inproc_sync *syncs[64], stack[ARRAY_SIZE(syncs)];
     int objs[ARRAY_SIZE(syncs)], alert_fd = 0;
     NTSTATUS ret;
-
-    if (do_fsync()) return fsync_wait_objects( count, handles, type != WaitAll, alertable, timeout );
-
-    if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
 
     assert( count <= ARRAY_SIZE(syncs) );
     objs[0] = -1;  /* make gcc happy, otherwise it thinks objs is not initialized */
@@ -958,6 +991,17 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
 
     while (count--) release_inproc_sync( syncs[count] );
     return ret;
+}
+
+static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+                             BOOLEAN alertable, const LARGE_INTEGER *timeout )
+{
+    if (do_fsync()) return fsync_wait_objects( count, handles, type != WaitAll, alertable, timeout );
+
+    if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+
+    if (count == 1) return inproc_wait_single( handles[0], alertable, timeout );
+    return inproc_wait_multi( count, handles, type, alertable, timeout );
 }
 
 static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,

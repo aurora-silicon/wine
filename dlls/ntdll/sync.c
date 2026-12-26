@@ -882,45 +882,56 @@ BOOLEAN WINAPI RtlTryAcquireSRWLockShared( RTL_SRWLOCK *lock )
     return FALSE;
 }
 
-struct cond_var
-{
-    ULONG seq;
+/* The low 32 bits hold the sequence waited on by RtlWaitOnAddress(). On
+ * 8-byte-aligned 64-bit variables, bit 32 indicates that waiters may be
+ * present. Sleepers set the flag before releasing the lock and never touch
+ * the variable after RtlWaitOnAddress() returns, because the storage may
+ * already have been destroyed or reused once notified. */
 #ifdef _WIN64
-    /* Number of threads currently sleeping on this condition variable
-     * (only used when the variable is 8-byte aligned; misaligned variables
-     * fall back to the 32-bit sequence path so 64-bit atomics never fault
-     * on ARM64 or overwrite adjacent packed struct members). */
-    ULONG waiters;
-#endif
-};
-#ifdef _WIN64
-C_ASSERT( sizeof(struct cond_var) == 8 );
-C_ASSERT( offsetof(struct cond_var, seq) == 0 );
-C_ASSERT( offsetof(struct cond_var, waiters) == sizeof(ULONG) );
+#define COND_VAR_HAS_WAITERS (1ULL << 32)
+C_ASSERT( sizeof(RTL_CONDITION_VARIABLE) == sizeof(ULONG64) );
 #else
-C_ASSERT( sizeof(struct cond_var) == 4 );
+C_ASSERT( sizeof(RTL_CONDITION_VARIABLE) == sizeof(ULONG) );
 #endif
+C_ASSERT( offsetof(RTL_CONDITION_VARIABLE, Ptr) == 0 );
+
+static inline ULONG prepare_cond_var_wait( RTL_CONDITION_VARIABLE *variable )
+{
+#ifdef _WIN64
+    if (!((ULONG_PTR)variable & 7))
+    {
+        union { RTL_CONDITION_VARIABLE *rtl; ULONG64 *u64; } u = { variable };
+        return (ULONG)__atomic_fetch_or( u.u64, COND_VAR_HAS_WAITERS, __ATOMIC_SEQ_CST );
+    }
+#endif
+    {
+        union { RTL_CONDITION_VARIABLE *rtl; ULONG *u32; } u = { variable };
+        return __atomic_load_n( u.u32, __ATOMIC_RELAXED );
+    }
+}
 
 #ifdef _WIN64
-static inline BOOL wake_cond_var_64( RTL_CONDITION_VARIABLE *variable )
+static inline BOOL wake_cond_var_64( RTL_CONDITION_VARIABLE *variable, BOOL all )
 {
-    union { RTL_CONDITION_VARIABLE *rtl; struct cond_var *c; ULONG64 *u64; } u = { variable };
-    union { struct cond_var c; ULONG64 u64; } old, new;
+    union { RTL_CONDITION_VARIABLE *rtl; ULONG64 *u64; } u = { variable };
+    ULONG64 old, new;
 
-    /* Pair with the SEQ_CST waiter increment in RtlSleepConditionVariable* so
-     * an idle wake (waiters == 0) skips both the sequence RMW and the
-     * futex_queues lookup without risking a lost wakeup. */
+    /* Pair with the SEQ_CST flag set in prepare_cond_var_wait() so an idle
+     * wake skips both the sequence RMW and the futex_queues lookup without
+     * risking a lost wakeup. */
     __atomic_thread_fence( __ATOMIC_SEQ_CST );
-    old.u64 = __atomic_load_n( u.u64, __ATOMIC_RELAXED );
-    for (;;)
+    old = __atomic_load_n( u.u64, __ATOMIC_RELAXED );
+    while (old & COND_VAR_HAS_WAITERS)
     {
-        if (!old.c.waiters) return FALSE;
-        new.c.seq = old.c.seq + 1;
-        new.c.waiters = old.c.waiters;
-        if (__atomic_compare_exchange_n( u.u64, &old.u64, new.u64, TRUE,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ))
+        /* Only a broadcast wakes every waiter on the old sequence; wrap the
+         * low 32-bit sequence independently so carry never hits bit 32+. */
+        new = (ULONG)(old + 1);
+        if (!all) new |= COND_VAR_HAS_WAITERS;
+        if (__atomic_compare_exchange_n( u.u64, &old, new, TRUE,
+                                         __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ))
             return TRUE;
     }
+    return FALSE;
 }
 #endif
 
@@ -960,12 +971,12 @@ void WINAPI RtlWakeConditionVariable( RTL_CONDITION_VARIABLE *variable )
 #ifdef _WIN64
     if (!((ULONG_PTR)variable & 7))
     {
-        if (wake_cond_var_64( variable ))
+        if (wake_cond_var_64( variable, FALSE ))
             RtlWakeAddressSingle( variable );
         return;
     }
 #endif
-    InterlockedIncrement( (LONG *)&variable->Ptr );
+    InterlockedIncrement( (LONG *)variable );
     RtlWakeAddressSingle( variable );
 }
 
@@ -979,12 +990,12 @@ void WINAPI RtlWakeAllConditionVariable( RTL_CONDITION_VARIABLE *variable )
 #ifdef _WIN64
     if (!((ULONG_PTR)variable & 7))
     {
-        if (wake_cond_var_64( variable ))
+        if (wake_cond_var_64( variable, TRUE ))
             RtlWakeAddressAll( variable );
         return;
     }
 #endif
-    InterlockedIncrement( (LONG *)&variable->Ptr );
+    InterlockedIncrement( (LONG *)variable );
     RtlWakeAddressAll( variable );
 }
 
@@ -1006,29 +1017,13 @@ void WINAPI RtlWakeAllConditionVariable( RTL_CONDITION_VARIABLE *variable )
 NTSTATUS WINAPI RtlSleepConditionVariableCS( RTL_CONDITION_VARIABLE *variable, RTL_CRITICAL_SECTION *crit,
                                              const LARGE_INTEGER *timeout )
 {
+    ULONG seq = prepare_cond_var_wait( variable );
     NTSTATUS status;
 
-#ifdef _WIN64
-    if (!((ULONG_PTR)variable & 7))
-    {
-        union { struct cond_var c; ULONG64 u64; } old;
-
-        old.u64 = __atomic_fetch_add( (ULONG64 *)&variable->Ptr, 1ULL << 32, __ATOMIC_SEQ_CST );
-        RtlLeaveCriticalSection( crit );
-        status = RtlWaitOnAddress( &variable->Ptr, &old.c.seq, sizeof(old.c.seq), timeout );
-        __atomic_fetch_sub( (ULONG64 *)&variable->Ptr, 1ULL << 32, __ATOMIC_RELAXED );
-        RtlEnterCriticalSection( crit );
-        return status;
-    }
-#endif
-    {
-        int value = *(int *)&variable->Ptr;
-
-        RtlLeaveCriticalSection( crit );
-        status = RtlWaitOnAddress( &variable->Ptr, &value, sizeof(value), timeout );
-        RtlEnterCriticalSection( crit );
-        return status;
-    }
+    RtlLeaveCriticalSection( crit );
+    status = RtlWaitOnAddress( variable, &seq, sizeof(seq), timeout );
+    RtlEnterCriticalSection( crit );
+    return status;
 }
 
 /***********************************************************************
@@ -1053,45 +1048,21 @@ NTSTATUS WINAPI RtlSleepConditionVariableCS( RTL_CONDITION_VARIABLE *variable, R
 NTSTATUS WINAPI RtlSleepConditionVariableSRW( RTL_CONDITION_VARIABLE *variable, RTL_SRWLOCK *lock,
                                               const LARGE_INTEGER *timeout, ULONG flags )
 {
+    ULONG seq = prepare_cond_var_wait( variable );
     NTSTATUS status;
 
-#ifdef _WIN64
-    if (!((ULONG_PTR)variable & 7))
-    {
-        union { struct cond_var c; ULONG64 u64; } old;
+    if (flags & RTL_CONDITION_VARIABLE_LOCKMODE_SHARED)
+        RtlReleaseSRWLockShared( lock );
+    else
+        RtlReleaseSRWLockExclusive( lock );
 
-        old.u64 = __atomic_fetch_add( (ULONG64 *)&variable->Ptr, 1ULL << 32, __ATOMIC_SEQ_CST );
-        if (flags & RTL_CONDITION_VARIABLE_LOCKMODE_SHARED)
-            RtlReleaseSRWLockShared( lock );
-        else
-            RtlReleaseSRWLockExclusive( lock );
+    status = RtlWaitOnAddress( variable, &seq, sizeof(seq), timeout );
 
-        status = RtlWaitOnAddress( &variable->Ptr, &old.c.seq, sizeof(old.c.seq), timeout );
-        __atomic_fetch_sub( (ULONG64 *)&variable->Ptr, 1ULL << 32, __ATOMIC_RELAXED );
-
-        if (flags & RTL_CONDITION_VARIABLE_LOCKMODE_SHARED)
-            RtlAcquireSRWLockShared( lock );
-        else
-            RtlAcquireSRWLockExclusive( lock );
-        return status;
-    }
-#endif
-    {
-        int value = *(int *)&variable->Ptr;
-
-        if (flags & RTL_CONDITION_VARIABLE_LOCKMODE_SHARED)
-            RtlReleaseSRWLockShared( lock );
-        else
-            RtlReleaseSRWLockExclusive( lock );
-
-        status = RtlWaitOnAddress( &variable->Ptr, &value, sizeof(value), timeout );
-
-        if (flags & RTL_CONDITION_VARIABLE_LOCKMODE_SHARED)
-            RtlAcquireSRWLockShared( lock );
-        else
-            RtlAcquireSRWLockExclusive( lock );
-        return status;
-    }
+    if (flags & RTL_CONDITION_VARIABLE_LOCKMODE_SHARED)
+        RtlAcquireSRWLockShared( lock );
+    else
+        RtlAcquireSRWLockExclusive( lock );
+    return status;
 }
 
 /* RtlWaitOnAddress() and RtlWakeAddress*(), hereafter referred to as "Win32

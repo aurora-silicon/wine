@@ -1990,6 +1990,8 @@ static DWORD WINAPI condvar_base_producer(void *arg)
     while (condvar_seq < 6) Sleep(1);
     EnterCriticalSection (&condvar_crit);
     pWakeAllConditionVariable(cv);
+    /* Reuse the storage before the notified thread can reacquire the lock. */
+    if (cv == &aligned_cv) cv->Ptr = &condvar_crit;
     LeaveCriticalSection (&condvar_crit);
 
     while (condvar_seq < 8) Sleep(1);
@@ -2005,6 +2007,7 @@ static DWORD WINAPI condvar_base_producer(void *arg)
     while (condvar_seq < 9) Sleep(1);
     pAcquireSRWLockExclusive(&condvar_srwlock);
     pWakeConditionVariable(cv);
+    if (cv == &aligned_cv) cv->Ptr = &condvar_srwlock;
     pReleaseSRWLockExclusive(&condvar_srwlock);
 
     while (condvar_seq < 10) Sleep(1);
@@ -2059,6 +2062,11 @@ static DWORD WINAPI condvar_base_consumer(void *arg)
     EnterCriticalSection (&condvar_crit);
     condvar_seq = 6;
     ret = pSleepConditionVariableCS(cv, &condvar_crit, 200);
+    if (cv == &aligned_cv)
+    {
+        ok(cv->Ptr == &condvar_crit, "Waiter changed reused storage to %p.\n", cv->Ptr);
+        pInitializeConditionVariable(cv);
+    }
     LeaveCriticalSection (&condvar_crit);
     ok (ret, "SleepConditionVariableCS should return TRUE on good wakeall\n");
     condvar_seq = 7;
@@ -2086,6 +2094,11 @@ static DWORD WINAPI condvar_base_consumer(void *arg)
     pAcquireSRWLockExclusive(&condvar_srwlock);
     condvar_seq = 9;
     ret = pSleepConditionVariableSRW(cv, &condvar_srwlock, 200, 0);
+    if (cv == &aligned_cv)
+    {
+        ok(cv->Ptr == &condvar_srwlock, "Waiter changed reused storage to %p.\n", cv->Ptr);
+        pInitializeConditionVariable(cv);
+    }
     pReleaseSRWLockExclusive(&condvar_srwlock);
     ok (ret, "pSleepConditionVariableSRW should return TRUE on good wake\n");
 

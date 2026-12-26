@@ -2181,6 +2181,14 @@ struct
 #pragma pack(pop)
 #endif
 
+#ifdef __x86_64__
+static struct
+{
+    ULONGLONG align[2];
+    DWORD words[6]; /* words[1] is at offset 4 mod 16; words[3] is at offset 12 mod 16 */
+} DECLSPEC_ALIGN(16) pack4_srwlock;
+#endif
+
 /* Sequence of acquire/release to check boundary conditions:
  *  0: init
  *
@@ -2698,6 +2706,58 @@ static void test_srwlock_example(void)
 
     trace("number of shared accesses per thread are c1 %ld, c2 %ld, c3 %ld\n", cnt1, cnt2, cnt3);
     trace("number of total exclusive accesses is %ld\n", srwlock_protected_value);
+}
+
+static SRWLOCK *shared_waiters_lock;
+static LONG shared_waiters_started;
+static LONG shared_waiters_acquired;
+
+static DWORD WINAPI srwlock_shared_waiter_thread(void *arg)
+{
+    InterlockedIncrement(&shared_waiters_started);
+    pAcquireSRWLockShared(shared_waiters_lock);
+    InterlockedIncrement(&shared_waiters_acquired);
+    pReleaseSRWLockShared(shared_waiters_lock);
+    return 0;
+}
+
+static void test_srwlock_shared_waiters(SRWLOCK *lock)
+{
+    HANDLE threads[4];
+    DWORD i, ret;
+
+    if (!pInitializeSRWLock)
+        return;
+
+    pInitializeSRWLock(lock);
+    shared_waiters_lock = lock;
+    shared_waiters_started = 0;
+    shared_waiters_acquired = 0;
+
+    pAcquireSRWLockExclusive(lock);
+
+    for (i = 0; i < ARRAY_SIZE(threads); i++)
+    {
+        threads[i] = CreateThread(NULL, 0, srwlock_shared_waiter_thread, NULL, 0, NULL);
+        ok(threads[i] != NULL, "CreateThread failed: %lu\n", GetLastError());
+    }
+
+    while (InterlockedCompareExchange(&shared_waiters_started, 0, 0) < (LONG)ARRAY_SIZE(threads))
+        Sleep(1);
+    Sleep(20);
+    ok(InterlockedCompareExchange(&shared_waiters_acquired, 0, 0) == 0,
+       "shared waiter acquired lock while held exclusive\n");
+
+    pReleaseSRWLockExclusive(lock);
+
+    ret = WaitForMultipleObjects(ARRAY_SIZE(threads), threads, TRUE, 5000);
+    ok(ret == WAIT_OBJECT_0, "WaitForMultipleObjects returned %lu\n", ret);
+    for (i = 0; i < ARRAY_SIZE(threads); i++)
+        CloseHandle(threads[i]);
+
+    ok(shared_waiters_acquired == (LONG)ARRAY_SIZE(threads),
+       "expected %u shared acquires, got %ld\n", (unsigned)ARRAY_SIZE(threads), shared_waiters_acquired);
+    ok(lock->Ptr == NULL, "expected lock to return to 0, got %p\n", lock->Ptr);
 }
 
 static void test_srwlock_quirk(void)
@@ -3427,7 +3487,15 @@ START_TEST(sync)
     test_condvars_base(&unaligned_cv.cv);
     test_condvars_consumer_producer();
     test_srwlock_base(&aligned_srwlock);
+    test_srwlock_shared_waiters(&aligned_srwlock);
     test_srwlock_quirk();
+#ifdef __x86_64__
+    ok(((ULONG_PTR)&pack4_srwlock.words[1] & 15) == 4, "unexpected alignment %p\n", &pack4_srwlock.words[1]);
+    ok(((ULONG_PTR)&pack4_srwlock.words[3] & 15) == 12, "unexpected alignment %p\n", &pack4_srwlock.words[3]);
+    test_srwlock_shared_waiters((SRWLOCK *)(void *)&pack4_srwlock.words[1]);
+    test_srwlock_shared_waiters((SRWLOCK *)(void *)&pack4_srwlock.words[3]);
+    test_srwlock_base((SRWLOCK *)(void *)&pack4_srwlock.words[3]);
+#endif
 #if defined(__i386__) || defined(__x86_64__)
     /* unaligned locks only work on x86 platforms */
     test_srwlock_base(&unaligned_srwlock.lock);

@@ -478,13 +478,25 @@ struct srw_lock
      * wakeups), we need to wait on two different addresses.
      * RtlAcquireSRWLockShared() needs to know the values of "exclusive_waiters"
      * and "owners", but RtlAcquireSRWLockExclusive() only needs to know the
-     * value of "owners", so the former can wait on the entire structure, and
-     * the latter waits only on the "owners" member. Note then that "owners"
-     * must not be the first element in the structure.
+     * value of "owners", so the former can wait on the low 32 bits
+     * (exclusive_waiters + owners), and the latter waits only on the "owners"
+     * member. Note then that "owners" must not be the first element in the
+     * structure.
      */
     unsigned short owners;
+#ifdef _WIN64
+    /* Number of threads waiting to acquire the lock shared (only used when
+     * the lock is 8-byte aligned; misaligned locks fall back to the 32-bit
+     * path so 64-bit atomics never fault on ARM64). */
+    unsigned int shared_waiters;
+#endif
 };
+#ifdef _WIN64
+C_ASSERT( sizeof(struct srw_lock) == 8 );
+C_ASSERT( offsetof(struct srw_lock, shared_waiters) == sizeof(LONG) );
+#else
 C_ASSERT( sizeof(struct srw_lock) == 4 );
+#endif
 
 /***********************************************************************
  *              RtlInitializeSRWLock (NTDLL.@)
@@ -522,8 +534,8 @@ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
 
         do
         {
-            old.s = *u.s;
-            new.s = old.s;
+            old.l = ReadNoFence( u.l );
+            new.l = old.l;
 
             if (!old.s.owners)
             {
@@ -553,7 +565,50 @@ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
  */
 void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
 {
-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l;
+#ifdef _WIN64
+            LONG64 *l64;
+#endif
+    } u = { lock };
+
+#ifdef _WIN64
+    if (!((ULONG_PTR)lock & 7))
+    {
+        BOOL waiting = FALSE;
+
+        for (;;)
+        {
+            union { struct srw_lock s; LONG64 l64; LONG l; } old, new;
+            BOOL wait;
+
+            do
+            {
+                old.l64 = ReadNoFence64( u.l64 );
+                new = old;
+
+                if (!old.s.exclusive_waiters)
+                {
+                    /* Not locked exclusive, and no exclusive waiters.
+                     * We can try to grab it. */
+                    ++new.s.owners;
+                    if (waiting)
+                        --new.s.shared_waiters;
+                    wait = FALSE;
+                }
+                else
+                {
+                    wait = TRUE;
+                    if (waiting) break;
+                    ++new.s.shared_waiters;
+                }
+            } while (InterlockedCompareExchange64( u.l64, new.l64, old.l64 ) != old.l64);
+
+            if (!wait) return;
+            waiting = TRUE;
+            RtlWaitOnAddress( u.s, &new.l, sizeof(LONG), NULL );
+        }
+    }
+#endif
 
     for (;;)
     {
@@ -562,8 +617,8 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
 
         do
         {
-            old.s = *u.s;
-            new = old;
+            old.l = ReadNoFence( u.l );
+            new.l = old.l;
 
             if (!old.s.exclusive_waiters)
             {
@@ -579,7 +634,7 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
         } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
 
         if (!wait) return;
-        RtlWaitOnAddress( u.s, &new.s, sizeof(struct srw_lock), NULL );
+        RtlWaitOnAddress( u.s, &new.l, sizeof(LONG), NULL );
     }
 }
 
@@ -588,13 +643,41 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
  */
 void WINAPI RtlReleaseSRWLockExclusive( RTL_SRWLOCK *lock )
 {
-    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+    union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l;
+#ifdef _WIN64
+            LONG64 *l64;
+#endif
+    } u = { lock };
     union { struct srw_lock s; LONG l; } old, new;
+
+#ifdef _WIN64
+    if (!((ULONG_PTR)lock & 7))
+    {
+        union { struct srw_lock s; LONG64 l64; } old64, new64;
+
+        do
+        {
+            old64.l64 = ReadNoFence64( u.l64 );
+            new64 = old64;
+
+            if (!(old64.s.exclusive_waiters & 1)) ERR("Lock %p is not owned exclusive!\n", lock);
+
+            new64.s.owners = 0;
+            new64.s.exclusive_waiters &= ~1;
+        } while (InterlockedCompareExchange64( u.l64, new64.l64, old64.l64 ) != old64.l64);
+
+        if (new64.s.exclusive_waiters)
+            RtlWakeAddressSingle( &u.s->owners );
+        else if (new64.s.shared_waiters)
+            RtlWakeAddressAll( u.s );
+        return;
+    }
+#endif
 
     do
     {
-        old.s = *u.s;
-        new = old;
+        old.l = ReadNoFence( u.l );
+        new.l = old.l;
 
         if (!(old.s.exclusive_waiters & 1)) ERR("Lock %p is not owned exclusive!\n", lock);
 
@@ -618,8 +701,8 @@ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
 
     do
     {
-        old.s = *u.s;
-        new = old;
+        old.l = ReadNoFence( u.l );
+        new.l = old.l;
 
         if (old.s.exclusive_waiters & 1) ERR("Lock %p is owned exclusive!\n", lock);
         else if (!old.s.owners) ERR("Lock %p is not owned shared!\n", lock);
@@ -646,8 +729,8 @@ BOOLEAN WINAPI RtlTryAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
 
     do
     {
-        old.s = *u.s;
-        new.s = old.s;
+        old.l = ReadNoFence( u.l );
+        new.l = old.l;
 
         if (!old.s.owners)
         {
@@ -676,8 +759,8 @@ BOOLEAN WINAPI RtlTryAcquireSRWLockShared( RTL_SRWLOCK *lock )
 
     do
     {
-        old.s = *u.s;
-        new.s = old.s;
+        old.l = ReadNoFence( u.l );
+        new.l = old.l;
 
         if (!old.s.exclusive_waiters)
         {

@@ -3091,6 +3091,11 @@ fail:
 static BOOL surface_get_fshack_dpi( struct surface *surface )
 {
     UINT dpi = NtUserGetDpiForWindow( surface->hwnd ), raw = NtUserGetWinMonitorDpi( surface->hwnd, MDT_RAW_DPI );
+    /* On Wayland, wp_viewporter scales the swapchain natively in the compositor
+     * (and display hardware), and host surfaces report currentExtent == UINT32_MAX
+     * with minImageExtent == 1x1, so fshack would both shrink the swapchain to 1x1
+     * and force an uncompressed STORAGE_BIT compute blit. */
+    if (surface->obj.instance->extensions.has_VK_KHR_wayland_surface) return 0;
     return fshack_enabled && dpi != raw ? raw : 0;
 }
 
@@ -3127,15 +3132,45 @@ static VkResult win32u_vkCreateSwapchainKHR( VkDevice client_device, const VkSwa
 
     /* If the swapchain image size is not equal to the presentation size (e.g. because of DPI virtualization or
      * display mode change emulation), MoltenVK's vkQueuePresentKHR returns VK_SUBOPTIMAL_KHR.
-     * Create the swapchain with VkSwapchainPresentScalingCreateInfoEXT to avoid this.
+     * Create the swapchain with VkSwapchainPresentScalingCreateInfoEXT to avoid this when the host
+     * surface actually supports stretch scaling, preserving any application pNext chain.
      */
     if (get_surface_rect( surface->hwnd, &client_rect, NtUserGetWinMonitorDpi( surface->hwnd, MDT_WINE_RAW_DPI ) ) &&
         !extents_equals( &create_info_host.imageExtent, &client_rect ) &&
+        !find_next_struct( create_info_host.pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT ) &&
         instance->extensions.has_VK_EXT_surface_maintenance1 &&
-        physical_device->extensions.has_VK_KHR_swapchain_maintenance1)
+        (device->extensions.has_VK_EXT_swapchain_maintenance1 ||
+         device->extensions.has_VK_KHR_swapchain_maintenance1) &&
+        instance->p_vkGetPhysicalDeviceSurfaceCapabilities2KHR)
     {
-        scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
-        create_info_host.pNext = &scaling;
+        VkSurfacePresentModeEXT present_mode_info =
+        {
+            .sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_EXT,
+            .presentMode = create_info_host.presentMode,
+        };
+        VkPhysicalDeviceSurfaceInfo2KHR surface_info =
+        {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+            .pNext = &present_mode_info,
+            .surface = create_info_host.surface,
+        };
+        VkSurfacePresentScalingCapabilitiesEXT scaling_caps =
+        {
+            .sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_EXT,
+        };
+        VkSurfaceCapabilities2KHR caps2 =
+        {
+            .sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR,
+            .pNext = &scaling_caps,
+        };
+        if (!instance->p_vkGetPhysicalDeviceSurfaceCapabilities2KHR( physical_device->host.physical_device,
+                                                                   &surface_info, &caps2 ) &&
+            (scaling_caps.supportedPresentScaling & VK_PRESENT_SCALING_STRETCH_BIT_EXT))
+        {
+            scaling.pNext = create_info_host.pNext;
+            scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_EXT;
+            create_info_host.pNext = &scaling;
+        }
     }
 
     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;

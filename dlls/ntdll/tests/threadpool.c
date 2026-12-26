@@ -2656,6 +2656,282 @@ static void test_tp_simple_recycle(void)
     CloseHandle(ctx.done_event);
 }
 
+struct oversub_ctx
+{
+    HANDLE gate_event;
+    HANDLE entered_event;
+    HANDLE done_event;
+    LONG entered;
+    LONG target_blockers;
+    LONG target_done;
+    LONG done;
+};
+
+static void CALLBACK oversub_blocker_cb(TP_CALLBACK_INSTANCE *instance, void *userdata)
+{
+    struct oversub_ctx *ctx = userdata;
+    HANDLE done_event = ctx->done_event;
+    LONG target_done = ctx->target_done;
+    if (InterlockedIncrement(&ctx->entered) == ctx->target_blockers)
+        SetEvent(ctx->entered_event);
+    WaitForSingleObject(ctx->gate_event, 5000);
+    if (InterlockedIncrement(&ctx->done) == target_done)
+        SetEvent(done_event);
+}
+
+static void CALLBACK oversub_unblocker_cb(TP_CALLBACK_INSTANCE *instance, void *userdata)
+{
+    struct oversub_ctx *ctx = userdata;
+    HANDLE done_event = ctx->done_event;
+    LONG target_done = ctx->target_done;
+    SetEvent(ctx->gate_event);
+    if (done_event && target_done && InterlockedIncrement(&ctx->done) == target_done)
+        SetEvent(done_event);
+}
+
+static DWORD WINAPI oversub_rtl_blocker_cb(void *userdata)
+{
+    oversub_blocker_cb(NULL, userdata);
+    return 0;
+}
+
+static DWORD WINAPI oversub_rtl_unblocker_cb(void *userdata)
+{
+    oversub_unblocker_cb(NULL, userdata);
+    return 0;
+}
+
+static void run_custom_oversub_case(DWORD max_threads, LONG blockers, BOOL immediate_release)
+{
+    TP_CALLBACK_ENVIRON environment;
+    struct oversub_ctx ctx, warm_ctx;
+    NTSTATUS status;
+    TP_POOL *pool;
+    DWORD result;
+    LONG i;
+
+    pool = NULL;
+    status = pTpAllocPool(&pool, NULL);
+    ok(!status, "TpAllocPool failed with status %lx\n", status);
+    if (max_threads != 500)
+        pTpSetPoolMaxThreads(pool, max_threads);
+
+    memset(&environment, 0, sizeof(environment));
+    environment.Version = 1;
+    environment.Pool = pool;
+
+    /* Complete one fast callback first so completed_callbacks advances before the burst. */
+    memset(&warm_ctx, 0, sizeof(warm_ctx));
+    warm_ctx.gate_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(warm_ctx.gate_event != NULL, "CreateEventW failed\n");
+    status = pTpSimpleTryPost(oversub_unblocker_cb, &warm_ctx, &environment);
+    ok(!status, "TpSimpleTryPost warmup failed with status %lx\n", status);
+    result = WaitForSingleObject(warm_ctx.gate_event, 2000);
+    ok(result == WAIT_OBJECT_0, "warmup callback timed out\n");
+    CloseHandle(warm_ctx.gate_event);
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.gate_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ctx.entered_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ctx.done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ctx.target_blockers = blockers;
+    ctx.target_done = blockers + 1;
+    ok(ctx.gate_event && ctx.entered_event && ctx.done_event, "CreateEventW failed\n");
+
+    for (i = 0; i < blockers; i++)
+    {
+        status = pTpSimpleTryPost(oversub_blocker_cb, &ctx, &environment);
+        ok(!status, "TpSimpleTryPost blocker failed with status %lx\n", status);
+    }
+    status = pTpSimpleTryPost(oversub_unblocker_cb, &ctx, &environment);
+    ok(!status, "TpSimpleTryPost unblocker failed with status %lx\n", status);
+
+    if (immediate_release)
+        pTpReleasePool(pool);
+
+    result = WaitForSingleObject(ctx.done_event, 2000);
+    ok(result == WAIT_OBJECT_0, "custom pool (max=%lu, blockers=%ld, imm_rel=%d) deadlocked\n",
+       max_threads, blockers, immediate_release);
+    if (result != WAIT_OBJECT_0)
+    {
+        SetEvent(ctx.gate_event);
+        WaitForSingleObject(ctx.done_event, 2000);
+    }
+
+    if (!immediate_release)
+        pTpReleasePool(pool);
+
+    CloseHandle(ctx.gate_event);
+    CloseHandle(ctx.entered_event);
+    CloseHandle(ctx.done_event);
+}
+
+static void test_tp_oversubscription_no_deadlock(void)
+{
+    struct oversub_ctx ctx;
+    SYSTEM_INFO si;
+    NTSTATUS status;
+    DWORD result;
+    LONG fast_max, i;
+    int iter;
+
+    GetSystemInfo(&si);
+    fast_max = si.dwNumberOfProcessors > 8 ? (LONG)si.dwNumberOfProcessors : 8;
+
+    ctx.gate_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ctx.entered_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ctx.done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(ctx.gate_event && ctx.entered_event && ctx.done_event, "CreateEventW failed\n");
+
+    /* Case 1: default pool, fast_max plain items wait for an event that item fast_max+1 sets. */
+    ResetEvent(ctx.gate_event);
+    ResetEvent(ctx.entered_event);
+    ResetEvent(ctx.done_event);
+    ctx.entered = 0;
+    ctx.done = 0;
+    ctx.target_blockers = fast_max;
+    ctx.target_done = fast_max + 1;
+    for (i = 0; i < fast_max; i++)
+    {
+        status = pTpSimpleTryPost(oversub_blocker_cb, &ctx, NULL);
+        ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+    }
+    result = WaitForSingleObject(ctx.entered_event, 2000);
+    ok(result == WAIT_OBJECT_0, "timed out waiting for default pool blockers to enter\n");
+    status = pTpSimpleTryPost(oversub_unblocker_cb, &ctx, NULL);
+    ok(!status, "TpSimpleTryPost unblocker failed with status %lx\n", status);
+    result = WaitForSingleObject(ctx.done_event, 2000);
+    ok(result == WAIT_OBJECT_0, "default pool plain oversubscription deadlocked (fast_max=%ld)\n", fast_max);
+    if (result != WAIT_OBJECT_0)
+    {
+        SetEvent(ctx.gate_event);
+        WaitForSingleObject(ctx.done_event, 2000);
+    }
+
+    /* Case 2: default pool, fast_max+2 WT_EXECUTELONGFUNCTION items followed by 1 plain item
+     * (exceeds any worker already spawned by Case 1). */
+    ResetEvent(ctx.gate_event);
+    ResetEvent(ctx.entered_event);
+    ResetEvent(ctx.done_event);
+    ctx.entered = 0;
+    ctx.done = 0;
+    ctx.target_blockers = fast_max + 2;
+    ctx.target_done = fast_max + 3;
+    for (i = 0; i < fast_max + 2; i++)
+    {
+        status = RtlQueueWorkItem(oversub_rtl_blocker_cb, &ctx, WT_EXECUTELONGFUNCTION);
+        ok(!status, "RtlQueueWorkItem long failed with status %lx\n", status);
+    }
+    result = WaitForSingleObject(ctx.entered_event, 2000);
+    ok(result == WAIT_OBJECT_0, "timed out waiting for long functions to enter\n");
+    status = RtlQueueWorkItem(oversub_rtl_unblocker_cb, &ctx, WT_EXECUTEDEFAULT);
+    ok(!status, "RtlQueueWorkItem plain failed with status %lx\n", status);
+    result = WaitForSingleObject(ctx.done_event, 2000);
+    ok(result == WAIT_OBJECT_0, "default pool long+plain oversubscription deadlocked\n");
+    if (result != WAIT_OBJECT_0)
+    {
+        SetEvent(ctx.gate_event);
+        WaitForSingleObject(ctx.done_event, 2000);
+    }
+
+    /* Case 2b: fresh custom pool, fast_max LongFunction items followed by 1 plain item. */
+    {
+        TP_CALLBACK_ENVIRON long_env, plain_env;
+        TP_POOL *pool = NULL;
+
+        status = pTpAllocPool(&pool, NULL);
+        ok(!status, "TpAllocPool failed with status %lx\n", status);
+        memset(&long_env, 0, sizeof(long_env));
+        long_env.Version = 1;
+        long_env.Pool = pool;
+        long_env.u.s.LongFunction = 1;
+        memset(&plain_env, 0, sizeof(plain_env));
+        plain_env.Version = 1;
+        plain_env.Pool = pool;
+
+        ResetEvent(ctx.gate_event);
+        ResetEvent(ctx.entered_event);
+        ResetEvent(ctx.done_event);
+        ctx.entered = 0;
+        ctx.done = 0;
+        ctx.target_blockers = fast_max;
+        ctx.target_done = fast_max + 1;
+        for (i = 0; i < fast_max; i++)
+        {
+            status = pTpSimpleTryPost(oversub_blocker_cb, &ctx, &long_env);
+            ok(!status, "TpSimpleTryPost long failed with status %lx\n", status);
+        }
+        result = WaitForSingleObject(ctx.entered_event, 2000);
+        ok(result == WAIT_OBJECT_0, "timed out waiting for custom pool long functions to enter\n");
+        status = pTpSimpleTryPost(oversub_unblocker_cb, &ctx, &plain_env);
+        ok(!status, "TpSimpleTryPost plain failed with status %lx\n", status);
+        result = WaitForSingleObject(ctx.done_event, 2000);
+        ok(result == WAIT_OBJECT_0, "custom pool long+plain oversubscription deadlocked\n");
+        if (result != WAIT_OBJECT_0)
+        {
+            SetEvent(ctx.gate_event);
+            WaitForSingleObject(ctx.done_event, 2000);
+        }
+        pTpReleasePool(pool);
+    }
+
+    /* Case 2c: growing TpSetPoolMaxThreads on a saturated pool unblocks pending items. */
+    {
+        TP_CALLBACK_ENVIRON env;
+        TP_POOL *pool = NULL;
+
+        status = pTpAllocPool(&pool, NULL);
+        ok(!status, "TpAllocPool failed with status %lx\n", status);
+        pTpSetPoolMaxThreads(pool, 4);
+        memset(&env, 0, sizeof(env));
+        env.Version = 1;
+        env.Pool = pool;
+
+        ResetEvent(ctx.gate_event);
+        ResetEvent(ctx.entered_event);
+        ResetEvent(ctx.done_event);
+        ctx.entered = 0;
+        ctx.done = 0;
+        ctx.target_blockers = 4;
+        ctx.target_done = 5;
+        for (i = 0; i < 4; i++)
+        {
+            status = pTpSimpleTryPost(oversub_blocker_cb, &ctx, &env);
+            ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+        }
+        result = WaitForSingleObject(ctx.entered_event, 2000);
+        ok(result == WAIT_OBJECT_0, "timed out waiting for saturated pool blockers\n");
+        status = pTpSimpleTryPost(oversub_unblocker_cb, &ctx, &env);
+        ok(!status, "TpSimpleTryPost unblocker failed with status %lx\n", status);
+        pTpSetPoolMaxThreads(pool, 64);
+        result = WaitForSingleObject(ctx.done_event, 2000);
+        ok(result == WAIT_OBJECT_0, "growing TpSetPoolMaxThreads deadlocked\n");
+        if (result != WAIT_OBJECT_0)
+        {
+            SetEvent(ctx.gate_event);
+            WaitForSingleObject(ctx.done_event, 2000);
+        }
+        pTpReleasePool(pool);
+    }
+
+    CloseHandle(ctx.gate_event);
+    CloseHandle(ctx.entered_event);
+    CloseHandle(ctx.done_event);
+
+    /* Case 3: custom pools (max=64 and max=500) with rapid < 20ms bursts exceeding fast_max. */
+    {
+        DWORD max64 = (DWORD)(fast_max + 16) > 64 ? (DWORD)(fast_max + 16) : 64;
+        DWORD max500 = (DWORD)(fast_max + 16) > 500 ? (DWORD)(fast_max + 16) : 500;
+        LONG blockers = fast_max + 4;
+
+        for (iter = 0; iter < 50; iter++)
+        {
+            run_custom_oversub_case(max64, blockers, (iter & 1) != 0);
+            run_custom_oversub_case(max500, blockers, FALSE);
+        }
+    }
+}
+
 START_TEST(threadpool)
 {
     test_RtlQueueWorkItem();
@@ -2666,6 +2942,7 @@ START_TEST(threadpool)
 
     test_tp_simple();
     test_tp_simple_recycle();
+    test_tp_oversubscription_no_deadlock();
     test_tp_work();
     test_tp_work_parallel_fanout();
     test_tp_work_scheduler();

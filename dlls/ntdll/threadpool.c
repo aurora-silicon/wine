@@ -45,6 +45,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(threadpool);
 #define THREADPOOL_SIMPLE_FREELIST_MAX 128
 #define THREADPOOL_IOQUEUE_BATCH_SIZE  64
 #define THREADPOOL_OVERSUB_SPAWN_MS    20
+#define THREADPOOL_OVERSUB_BUSY_MS     200
+#define THREADPOOL_MONITOR_BATCH_SIZE  64
 
 #if defined(__GNUC__) || defined(__clang__)
 #define tp_read_ptr_acquire(ptr)       __atomic_load_n( (ptr), __ATOMIC_ACQUIRE )
@@ -130,12 +132,18 @@ struct threadpool
     int                     fast_max_workers;
     int                     num_workers;
     int                     num_pending_items;
+    int                     num_pending_long_items;
     int                     num_running_workers;
+    int                     num_long_workers;
     int                     num_sleepers;
     int                     num_pending_wakes;
     ULONG                   completed_callbacks;
+    BOOL                    monitor_armed;
     ULONG                   last_oversub_completed;
     ULONGLONG               last_oversub_time_ms;
+    ULONGLONG               oversub_busy_since_ms;
+    unsigned int            oversub_stall_streak;
+    struct list             monitor_entry;
     struct list             simple_freelist;
     unsigned int            simple_freelist_count;
     TP_POOL_STACK_INFORMATION stack_info;
@@ -149,6 +157,7 @@ struct tp_pool_action
     BOOL                        wake_worker;
     BOOL                        pin_pool_for_wake;
     BOOL                        spawn_worker;
+    BOOL                        arm_monitor;
     TP_POOL_STACK_INFORMATION   stack_info;
 };
 
@@ -259,6 +268,8 @@ struct threadpool_instance
     DWORD                   threadid;
     BOOL                    associated;
     BOOL                    may_run_long;
+    BOOL                    wait_thread;
+    BOOL                    long_counted;
     struct
     {
         CRITICAL_SECTION    *critical_section;
@@ -363,6 +374,33 @@ static RTL_CRITICAL_SECTION_DEBUG ioqueue_debug =
       0, 0, { (DWORD_PTR)(__FILE__ ": ioqueue.cs") }
 };
 
+/* global oversubscription starvation monitor */
+static RTL_CRITICAL_SECTION_DEBUG oversub_monitor_debug;
+
+static struct
+{
+    CRITICAL_SECTION        cs;
+    BOOL                    thread_running;
+    ULONG                   wake_serial;
+    struct list             pools;
+    RTL_CONDITION_VARIABLE  update_event;
+}
+oversub_monitor =
+{
+    { &oversub_monitor_debug, -1, 0, 0, 0, THREADPOOL_CS_SPIN_COUNT }, /* cs */
+    FALSE,                                                             /* thread_running */
+    0,                                                                 /* wake_serial */
+    LIST_INIT( oversub_monitor.pools ),                                /* pools */
+    RTL_CONDITION_VARIABLE_INIT                                        /* update_event */
+};
+
+static RTL_CRITICAL_SECTION_DEBUG oversub_monitor_debug =
+{
+    0, 0, &oversub_monitor.cs,
+    { &oversub_monitor_debug.ProcessLocksList, &oversub_monitor_debug.ProcessLocksList },
+      0, 0, { (DWORD_PTR)(__FILE__ ": oversub_monitor.cs") }
+};
+
 static inline struct threadpool *impl_from_TP_POOL( TP_POOL *pool )
 {
     return (struct threadpool *)pool;
@@ -407,6 +445,9 @@ static inline struct threadpool_instance *impl_from_TP_CALLBACK_INSTANCE( TP_CAL
 }
 
 static void CALLBACK threadpool_worker_proc( void *param );
+static void CALLBACK oversub_monitor_thread_proc( void *param );
+static void tp_oversub_monitor_arm( struct threadpool *pool );
+static void tp_oversub_monitor_notify( void );
 static void tp_object_submit_locked( struct threadpool_object *object, BOOL signaled,
                                      struct tp_pool_action *action );
 static void tp_object_submit( struct threadpool_object *object, BOOL signaled );
@@ -1202,28 +1243,6 @@ static NTSTATUS tp_spawn_worker_thread_unlocked( struct threadpool *pool,
     return status;
 }
 
-static void tp_rollback_worker_spawn( struct threadpool *pool )
-{
-    BOOL wake = FALSE;
-
-    RtlEnterCriticalSection( &pool->cs );
-    assert( pool->num_workers > 0 );
-    pool->num_workers--;
-    if (!pool->shutdown && pool->num_pending_wakes < pool->num_pending_items &&
-        pool->num_sleepers > pool->num_pending_wakes)
-    {
-        pool->num_pending_wakes++;
-        wake = TRUE;
-    }
-    RtlLeaveCriticalSection( &pool->cs );
-
-    /* Caller still owns the reserved worker refcount until tp_threadpool_release(). */
-    if (wake)
-        RtlWakeConditionVariable( &pool->update_event );
-
-    tp_threadpool_release( pool );
-}
-
 static ULONGLONG tp_monotonic_ms( void )
 {
     LARGE_INTEGER now, freq;
@@ -1234,6 +1253,59 @@ static ULONGLONG tp_monotonic_ms( void )
     if (freq.QuadPart > 0)
         return (ULONGLONG)now.QuadPart * 1000 / (ULONGLONG)freq.QuadPart;
     return 0;
+}
+
+static void tp_pool_arm_monitor_locked( struct threadpool *pool, struct tp_pool_action *action )
+{
+    ULONGLONG now_ms;
+
+    if (pool->monitor_armed)
+        return;
+
+    now_ms = tp_monotonic_ms();
+    pool->monitor_armed          = TRUE;
+    pool->last_oversub_completed = pool->completed_callbacks;
+    pool->last_oversub_time_ms   = now_ms;
+    pool->oversub_busy_since_ms  = now_ms;
+    pool->oversub_stall_streak   = 0;
+    InterlockedIncrement( &pool->refcount );
+    action->arm_monitor          = TRUE;
+}
+
+static void tp_rollback_worker_spawn( struct threadpool *pool )
+{
+    struct tp_pool_action action;
+
+    action.pool = pool;
+    action.wake_worker = FALSE;
+    action.pin_pool_for_wake = FALSE;
+    action.spawn_worker = FALSE;
+    action.arm_monitor = FALSE;
+
+    RtlEnterCriticalSection( &pool->cs );
+    assert( pool->num_workers > 0 );
+    pool->num_workers--;
+    if (!pool->shutdown && pool->num_pending_wakes < pool->num_pending_items &&
+        pool->num_sleepers > pool->num_pending_wakes)
+    {
+        pool->num_pending_wakes++;
+        action.wake_worker = TRUE;
+    }
+    if (pool->num_pending_items > 0 &&
+        pool->num_running_workers + pool->num_pending_items > pool->num_workers &&
+        pool->num_workers < pool->max_workers)
+    {
+        tp_pool_arm_monitor_locked( pool, &action );
+    }
+    RtlLeaveCriticalSection( &pool->cs );
+
+    /* Caller still owns the reserved worker refcount until tp_threadpool_release(). */
+    if (action.wake_worker)
+        RtlWakeConditionVariable( &pool->update_event );
+    if (action.arm_monitor)
+        tp_oversub_monitor_arm( pool );
+
+    tp_threadpool_release( pool );
 }
 
 static int tp_default_fast_max_workers( int max_workers )
@@ -1252,6 +1324,7 @@ static void tp_pool_plan_wakeup_locked( struct threadpool *pool, BOOL may_run_lo
     action->wake_worker = FALSE;
     action->pin_pool_for_wake = FALSE;
     action->spawn_worker = FALSE;
+    action->arm_monitor = FALSE;
 
     if (pool->shutdown)
         return;
@@ -1266,40 +1339,35 @@ static void tp_pool_plan_wakeup_locked( struct threadpool *pool, BOOL may_run_lo
     if (pool->num_running_workers + pool->num_pending_items > pool->num_workers &&
         pool->num_workers < pool->max_workers)
     {
-        BOOL allow_spawn = (pool->num_workers < pool->fast_max_workers || may_run_long);
+        int fast_limit = pool->fast_max_workers;
+        int long_reserve = pool->num_long_workers + pool->num_pending_long_items;
 
-        if (!allow_spawn && pool->num_running_workers >= pool->num_workers)
-        {
-            ULONGLONG now_ms = tp_monotonic_ms();
+        if (long_reserve > pool->max_workers - fast_limit)
+            fast_limit = pool->max_workers;
+        else
+            fast_limit += long_reserve;
 
-            if (pool->completed_callbacks != pool->last_oversub_completed)
-            {
-                pool->last_oversub_completed = pool->completed_callbacks;
-                pool->last_oversub_time_ms = now_ms;
-            }
-            else if (now_ms - pool->last_oversub_time_ms >= THREADPOOL_OVERSUB_SPAWN_MS)
-            {
-                pool->last_oversub_time_ms = now_ms;
-                allow_spawn = TRUE;
-            }
-        }
-
-        if (allow_spawn)
+        if (pool->num_workers < fast_limit || may_run_long)
         {
             pool->num_workers++;
-            if (pool->num_workers == pool->fast_max_workers)
-            {
-                pool->last_oversub_completed = pool->completed_callbacks;
-                pool->last_oversub_time_ms = tp_monotonic_ms();
-            }
             InterlockedIncrement( &pool->refcount );
             action->stack_info = pool->stack_info;
             action->spawn_worker = TRUE;
+
+            if (pool->num_running_workers + pool->num_pending_items > pool->num_workers &&
+                pool->num_workers < pool->max_workers)
+            {
+                tp_pool_arm_monitor_locked( pool, action );
+            }
+        }
+        else
+        {
+            tp_pool_arm_monitor_locked( pool, action );
         }
     }
 
-    /* Keep a custom pool alive across an unlocked CV wake when no worker spawn ref is held. */
-    if (action->wake_worker && !action->spawn_worker &&
+    /* Keep a custom pool alive across an unlocked CV wake when no worker spawn or monitor ref is held. */
+    if (action->wake_worker && !action->spawn_worker && !action->arm_monitor &&
         pool != tp_read_ptr_acquire( &default_threadpool ))
     {
         InterlockedIncrement( &pool->refcount );
@@ -1322,6 +1390,283 @@ static void tp_pool_execute_action_unlocked( const struct tp_pool_action *action
         if (status != STATUS_SUCCESS)
             tp_rollback_worker_spawn( action->pool );
     }
+
+    if (action->arm_monitor)
+        tp_oversub_monitor_arm( action->pool );
+}
+
+struct tp_monitor_spawn
+{
+    struct threadpool          *pool;
+    TP_POOL_STACK_INFORMATION   stack_info;
+    int                         count;
+};
+
+struct tp_monitor_wake
+{
+    struct threadpool          *pool;
+    BOOL                        pin_pool;
+};
+
+static void tp_oversub_monitor_notify( void )
+{
+    BOOL wake;
+
+    RtlEnterCriticalSection( &oversub_monitor.cs );
+    oversub_monitor.wake_serial++;
+    wake = oversub_monitor.thread_running;
+    RtlLeaveCriticalSection( &oversub_monitor.cs );
+
+    if (wake)
+        RtlWakeConditionVariable( &oversub_monitor.update_event );
+}
+
+static void tp_oversub_monitor_arm( struct threadpool *pool )
+{
+    BOOL spawn_thread = FALSE;
+    BOOL wake = FALSE;
+
+    RtlEnterCriticalSection( &oversub_monitor.cs );
+    list_add_tail( &oversub_monitor.pools, &pool->monitor_entry );
+    oversub_monitor.wake_serial++;
+    if (!oversub_monitor.thread_running)
+    {
+        oversub_monitor.thread_running = TRUE;
+        spawn_thread = TRUE;
+    }
+    else
+    {
+        wake = TRUE;
+    }
+    RtlLeaveCriticalSection( &oversub_monitor.cs );
+
+    if (wake)
+    {
+        RtlWakeConditionVariable( &oversub_monitor.update_event );
+        return;
+    }
+
+    if (spawn_thread)
+    {
+        HANDLE thread;
+        NTSTATUS status = RtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0, 0, 0,
+                                               oversub_monitor_thread_proc, NULL, &thread, NULL );
+        if (status == STATUS_SUCCESS)
+        {
+            NtClose( thread );
+        }
+        else
+        {
+            for (;;)
+            {
+                struct threadpool *to_release[THREADPOOL_MONITOR_BATCH_SIZE];
+                unsigned int num_releases = 0, i;
+                struct threadpool *p, *next;
+                BOOL done;
+
+                RtlEnterCriticalSection( &oversub_monitor.cs );
+                LIST_FOR_EACH_ENTRY_SAFE( p, next, &oversub_monitor.pools, struct threadpool, monitor_entry )
+                {
+                    RtlEnterCriticalSection( &p->cs );
+                    list_remove( &p->monitor_entry );
+                    p->monitor_armed = FALSE;
+                    RtlLeaveCriticalSection( &p->cs );
+                    to_release[num_releases++] = p;
+                    if (num_releases == ARRAY_SIZE(to_release))
+                        break;
+                }
+                done = list_empty( &oversub_monitor.pools );
+                if (done)
+                    oversub_monitor.thread_running = FALSE;
+                RtlLeaveCriticalSection( &oversub_monitor.cs );
+
+                for (i = 0; i < num_releases; ++i)
+                    tp_threadpool_release( to_release[i] );
+
+                if (done)
+                    break;
+            }
+        }
+    }
+}
+
+static void CALLBACK oversub_monitor_thread_proc( void *param )
+{
+    TRACE( "starting oversubscription monitor thread\n" );
+    set_thread_name( L"wine_threadpool_monitor" );
+
+    RtlEnterCriticalSection( &oversub_monitor.cs );
+    for (;;)
+    {
+        struct tp_monitor_spawn to_spawn[THREADPOOL_MONITOR_BATCH_SIZE];
+        struct tp_monitor_wake  to_wake[THREADPOOL_MONITOR_BATCH_SIZE];
+        struct threadpool      *to_release[THREADPOOL_MONITOR_BATCH_SIZE];
+        unsigned int num_spawns = 0, num_wakes = 0, num_releases = 0, i;
+        ULONGLONG now_ms, min_wait_ms;
+        ULONG serial;
+        BOOL batch_full = FALSE;
+        struct threadpool *pool, *next;
+
+        if (list_empty( &oversub_monitor.pools ))
+        {
+            LARGE_INTEGER idle_timeout;
+            idle_timeout.QuadPart = (LONGLONG)THREADPOOL_WORKER_TIMEOUT * -10000;
+            if (RtlSleepConditionVariableCS( &oversub_monitor.update_event, &oversub_monitor.cs,
+                                             &idle_timeout ) == STATUS_TIMEOUT &&
+                list_empty( &oversub_monitor.pools ))
+            {
+                break;
+            }
+            continue;
+        }
+
+        serial = oversub_monitor.wake_serial;
+        now_ms = tp_monotonic_ms();
+        min_wait_ms = THREADPOOL_OVERSUB_SPAWN_MS;
+
+        LIST_FOR_EACH_ENTRY_SAFE( pool, next, &oversub_monitor.pools, struct threadpool, monitor_entry )
+        {
+            if (num_spawns == ARRAY_SIZE(to_spawn) ||
+                num_wakes == ARRAY_SIZE(to_wake) ||
+                num_releases == ARRAY_SIZE(to_release))
+            {
+                batch_full = TRUE;
+                break;
+            }
+
+            RtlEnterCriticalSection( &pool->cs );
+
+            if (!pool->num_pending_items || pool->num_workers >= pool->max_workers)
+            {
+                list_remove( &pool->monitor_entry );
+                pool->monitor_armed = FALSE;
+                to_release[num_releases++] = pool;
+                RtlLeaveCriticalSection( &pool->cs );
+                continue;
+            }
+
+            if (pool->num_pending_wakes < pool->num_pending_items &&
+                pool->num_sleepers > pool->num_pending_wakes)
+            {
+                BOOL pin = (pool != tp_read_ptr_acquire( &default_threadpool ));
+                pool->num_pending_wakes++;
+                if (pin)
+                    InterlockedIncrement( &pool->refcount );
+                to_wake[num_wakes].pool = pool;
+                to_wake[num_wakes].pin_pool = pin;
+                num_wakes++;
+            }
+
+            if (pool->num_sleepers == 0)
+            {
+                int spawn_count = 0;
+
+                if (pool->completed_callbacks != pool->last_oversub_completed)
+                {
+                    ULONGLONG busy_elapsed = (now_ms > pool->oversub_busy_since_ms)
+                                             ? (now_ms - pool->oversub_busy_since_ms) : 0;
+
+                    pool->last_oversub_completed = pool->completed_callbacks;
+                    pool->last_oversub_time_ms = now_ms;
+                    pool->oversub_stall_streak = 0;
+
+                    if (busy_elapsed >= THREADPOOL_OVERSUB_BUSY_MS &&
+                        pool->num_running_workers + pool->num_pending_items > pool->num_workers)
+                    {
+                        spawn_count = 1;
+                        pool->oversub_busy_since_ms = now_ms;
+                    }
+                }
+                else
+                {
+                    ULONGLONG elapsed = (now_ms > pool->last_oversub_time_ms)
+                                        ? (now_ms - pool->last_oversub_time_ms) : 0;
+
+                    if (elapsed >= THREADPOOL_OVERSUB_SPAWN_MS)
+                    {
+                        int need = pool->num_running_workers + pool->num_pending_items - pool->num_workers;
+                        int avail = pool->max_workers - pool->num_workers;
+                        int step = 1 << min( pool->oversub_stall_streak, 3u );
+
+                        if (need < 1)
+                            need = 1;
+                        spawn_count = min( min( need, avail ), step );
+                        pool->last_oversub_time_ms = now_ms;
+                        pool->oversub_busy_since_ms = now_ms;
+                        if (pool->oversub_stall_streak < 3)
+                            pool->oversub_stall_streak++;
+                    }
+                    else
+                    {
+                        ULONGLONG rem = THREADPOOL_OVERSUB_SPAWN_MS - elapsed;
+                        if (rem < min_wait_ms)
+                            min_wait_ms = rem;
+                    }
+                }
+
+                if (spawn_count > 0)
+                {
+                    pool->num_workers += spawn_count;
+                    InterlockedExchangeAdd( &pool->refcount, spawn_count );
+                    to_spawn[num_spawns].pool = pool;
+                    to_spawn[num_spawns].stack_info = pool->stack_info;
+                    to_spawn[num_spawns].count = spawn_count;
+                    num_spawns++;
+                }
+            }
+
+            RtlLeaveCriticalSection( &pool->cs );
+        }
+
+        if (num_spawns || num_wakes || num_releases)
+        {
+            RtlLeaveCriticalSection( &oversub_monitor.cs );
+
+            for (i = 0; i < num_wakes; ++i)
+            {
+                RtlWakeConditionVariable( &to_wake[i].pool->update_event );
+                if (to_wake[i].pin_pool)
+                    tp_threadpool_release( to_wake[i].pool );
+            }
+
+            for (i = 0; i < num_spawns; ++i)
+            {
+                int j;
+                for (j = 0; j < to_spawn[i].count; ++j)
+                {
+                    if (tp_spawn_worker_thread_unlocked( to_spawn[i].pool, &to_spawn[i].stack_info ) != STATUS_SUCCESS)
+                        tp_rollback_worker_spawn( to_spawn[i].pool );
+                }
+            }
+
+            for (i = 0; i < num_releases; ++i)
+                tp_threadpool_release( to_release[i] );
+
+            RtlEnterCriticalSection( &oversub_monitor.cs );
+            if (batch_full)
+                continue;
+        }
+
+        if (list_empty( &oversub_monitor.pools ))
+            continue;
+
+        if (oversub_monitor.wake_serial != serial)
+            continue;
+
+        {
+            LARGE_INTEGER wait_timeout;
+            if (min_wait_ms < 1)
+                min_wait_ms = 1;
+            wait_timeout.QuadPart = (LONGLONG)min_wait_ms * -10000;
+            RtlSleepConditionVariableCS( &oversub_monitor.update_event, &oversub_monitor.cs, &wait_timeout );
+        }
+    }
+
+    oversub_monitor.thread_running = FALSE;
+    RtlLeaveCriticalSection( &oversub_monitor.cs );
+
+    TRACE( "terminating oversubscription monitor thread\n" );
+    RtlExitUserThread( 0 );
 }
 
 /***********************************************************************
@@ -1784,7 +2129,7 @@ static void CALLBACK ioqueue_thread_proc( void *param )
                     completion->cvalue = entries[i].CompletionValue;
 
                     tp_object_submit_locked( io, FALSE, &action );
-                    if (action.wake_worker || action.spawn_worker)
+                    if (action.wake_worker || action.spawn_worker || action.arm_monitor)
                         actions[num_actions++] = action;
                 }
             }
@@ -1933,12 +2278,18 @@ static NTSTATUS tp_threadpool_alloc( struct threadpool **out )
     pool->fast_max_workers        = tp_default_fast_max_workers( pool->max_workers );
     pool->num_workers             = 0;
     pool->num_pending_items       = 0;
+    pool->num_pending_long_items  = 0;
     pool->num_running_workers     = 0;
+    pool->num_long_workers        = 0;
     pool->num_sleepers            = 0;
     pool->num_pending_wakes       = 0;
     pool->completed_callbacks     = 0;
+    pool->monitor_armed           = FALSE;
     pool->last_oversub_completed  = 0;
     pool->last_oversub_time_ms    = 0;
+    pool->oversub_busy_since_ms   = 0;
+    pool->oversub_stall_streak    = 0;
+    memset( &pool->monitor_entry, 0, sizeof(pool->monitor_entry) );
     list_init( &pool->simple_freelist );
     pool->simple_freelist_count   = 0;
     pool->stack_info.StackReserve = nt->OptionalHeader.SizeOfStackReserve;
@@ -1960,18 +2311,21 @@ static NTSTATUS tp_threadpool_alloc( struct threadpool **out )
  */
 static void tp_threadpool_shutdown( struct threadpool *pool )
 {
-    BOOL wake;
+    BOOL wake, wake_monitor;
 
     assert( pool != tp_read_ptr_acquire( &default_threadpool ) );
 
     RtlEnterCriticalSection( &pool->cs );
     pool->shutdown = TRUE;
     wake = (pool->num_sleepers > 0);
+    wake_monitor = pool->monitor_armed;
     pool->num_pending_wakes = pool->num_sleepers;
     RtlLeaveCriticalSection( &pool->cs );
 
     if (wake)
         RtlWakeAllConditionVariable( &pool->update_event );
+    if (wake_monitor)
+        tp_oversub_monitor_notify();
 }
 
 /***********************************************************************
@@ -1992,7 +2346,10 @@ static BOOL tp_threadpool_release( struct threadpool *pool )
     assert( pool->shutdown );
     assert( !pool->objcount );
     assert( !pool->num_pending_items );
+    assert( !pool->num_pending_long_items );
     assert( !pool->num_running_workers );
+    assert( !pool->num_long_workers );
+    assert( !pool->monitor_armed );
     for (i = 0; i < ARRAY_SIZE(pool->pools); ++i)
         assert( list_empty( &pool->pools[i] ) );
 
@@ -2287,6 +2644,8 @@ static void tp_object_submit_locked( struct threadpool_object *object, BOOL sign
     if (!object->num_pending_callbacks++)
         list_add_tail( &pool->pools[object->priority], &object->pool_entry );
     pool->num_pending_items++;
+    if (object->may_run_long)
+        pool->num_pending_long_items++;
 
     /* Count how often the object was signaled. */
     if (object->type == TP_OBJECT_TYPE_WAIT && signaled)
@@ -2344,6 +2703,11 @@ static void tp_object_cancel( struct threadpool_object *object )
         object->num_pending_callbacks = 0;
         assert( pool->num_pending_items >= pending_callbacks );
         pool->num_pending_items -= pending_callbacks;
+        if (object->may_run_long)
+        {
+            assert( pool->num_pending_long_items >= pending_callbacks );
+            pool->num_pending_long_items -= pending_callbacks;
+        }
         list_remove( &object->pool_entry );
 
         if (object->type == TP_OBJECT_TYPE_WAIT)
@@ -2397,34 +2761,7 @@ static void tp_object_wait( struct threadpool_object *object, BOOL group_wait )
         (*waiters)++;
         do
         {
-            LARGE_INTEGER timeout, *timeout_ptr = NULL;
-            ULONG prev_completed = pool->completed_callbacks;
-
-            if (pool->num_pending_items > 0 &&
-                pool->num_workers >= pool->fast_max_workers &&
-                pool->num_workers < pool->max_workers)
-            {
-                timeout.QuadPart = (LONGLONG)THREADPOOL_OVERSUB_SPAWN_MS * -10000;
-                timeout_ptr = &timeout;
-            }
-
-            if (RtlSleepConditionVariableCS( event, &pool->cs, timeout_ptr ) == STATUS_TIMEOUT &&
-                !pool->shutdown &&
-                pool->num_pending_items > 0 &&
-                pool->num_running_workers >= pool->num_workers &&
-                pool->num_workers < pool->max_workers &&
-                pool->completed_callbacks == prev_completed)
-            {
-                TP_POOL_STACK_INFORMATION stack_info = pool->stack_info;
-                pool->num_workers++;
-                InterlockedIncrement( &pool->refcount );
-                RtlLeaveCriticalSection( &pool->cs );
-
-                if (tp_spawn_worker_thread_unlocked( pool, &stack_info ) != STATUS_SUCCESS)
-                    tp_rollback_worker_spawn( pool );
-
-                RtlEnterCriticalSection( &pool->cs );
-            }
+            RtlSleepConditionVariableCS( event, &pool->cs, NULL );
         }
         while (!object_is_finished( object, group_wait ));
         (*waiters)--;
@@ -2560,7 +2897,7 @@ static void tp_object_execute( struct threadpool_object *object, BOOL wait_threa
     struct io_completion completion;
     struct threadpool *pool = object->pool;
     TP_WAIT_RESULT wait_result = 0;
-    BOOL wake_group = FALSE, wake_finished = FALSE;
+    BOOL wake_group = FALSE, wake_finished = FALSE, long_counted = FALSE;
     NTSTATUS status;
 
     object->num_pending_callbacks--;
@@ -2579,7 +2916,14 @@ static void tp_object_execute( struct threadpool_object *object, BOOL wait_threa
 
     /* Leave critical section and do the actual callback. */
     if (!wait_thread)
+    {
         pool->num_running_workers++;
+        if (object->may_run_long)
+        {
+            pool->num_long_workers++;
+            long_counted = TRUE;
+        }
+    }
     object->num_associated_callbacks++;
     object->num_running_callbacks++;
     RtlLeaveCriticalSection( &pool->cs );
@@ -2591,6 +2935,8 @@ static void tp_object_execute( struct threadpool_object *object, BOOL wait_threa
     instance.threadid                   = GetCurrentThreadId();
     instance.associated                 = TRUE;
     instance.may_run_long               = object->may_run_long;
+    instance.wait_thread                = wait_thread;
+    instance.long_counted               = long_counted;
     instance.cleanup.critical_section   = NULL;
     instance.cleanup.mutex              = NULL;
     instance.cleanup.semaphore          = NULL;
@@ -2703,6 +3049,11 @@ skip_cleanup:
     {
         assert( pool->num_running_workers > 0 );
         pool->num_running_workers--;
+        if (instance.long_counted)
+        {
+            assert( pool->num_long_workers > 0 );
+            pool->num_long_workers--;
+        }
         pool->completed_callbacks++;
     }
 
@@ -2762,6 +3113,11 @@ static void CALLBACK threadpool_worker_proc( void *param )
                 list_add_tail( &pool->pools[object->priority], &object->pool_entry );
 
             pool->num_pending_items--;
+            if (object->may_run_long)
+            {
+                assert( pool->num_pending_long_items > 0 );
+                pool->num_pending_long_items--;
+            }
             tp_object_execute( object, FALSE, &wake_group, &wake_finished );
 
             if (!object->holds_pool_ref)
@@ -3093,6 +3449,12 @@ NTSTATUS WINAPI TpCallbackMayRunLong( TP_CALLBACK_INSTANCE *instance )
     pool = object->pool;
     RtlEnterCriticalSection( &pool->cs );
 
+    if (!this->wait_thread && !this->long_counted)
+    {
+        pool->num_long_workers++;
+        this->long_counted = TRUE;
+    }
+
     /* Start new worker threads if required without holding pool->cs across thread creation. */
     if (pool->num_running_workers + pool->num_pending_items >= pool->num_workers)
     {
@@ -3407,6 +3769,8 @@ VOID WINAPI TpReleaseWork( TP_WORK *work )
 VOID WINAPI TpSetPoolMaxThreads( TP_POOL *pool, DWORD maximum )
 {
     struct threadpool *this = impl_from_TP_POOL( pool );
+    struct tp_pool_action action;
+    BOOL run_action = FALSE;
 
     TRACE( "%p %lu\n", pool, maximum );
 
@@ -3415,7 +3779,16 @@ VOID WINAPI TpSetPoolMaxThreads( TP_POOL *pool, DWORD maximum )
     this->min_workers = min( this->min_workers, this->max_workers );
     this->fast_max_workers = (this->max_workers <= 32) ? this->max_workers
                                                        : tp_default_fast_max_workers( this->max_workers );
+    this->fast_max_workers = max( this->fast_max_workers, this->min_workers );
+    if (!this->shutdown && this->num_pending_items > 0)
+    {
+        tp_pool_plan_wakeup_locked( this, FALSE, &action );
+        run_action = TRUE;
+    }
     RtlLeaveCriticalSection( &this->cs );
+
+    if (run_action)
+        tp_pool_execute_action_unlocked( &action );
 }
 
 /***********************************************************************
@@ -3755,6 +4128,8 @@ static NTSTATUS tp_simple_try_post_fast( enum threadpool_objtype type,
     list_add_tail( &pool->pools[priority], &object->pool_entry );
     pool->objcount++;
     pool->num_pending_items++;
+    if (may_run_long)
+        pool->num_pending_long_items++;
 
     tp_pool_plan_wakeup_locked( pool, may_run_long, &action );
     RtlLeaveCriticalSection( &pool->cs );

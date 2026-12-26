@@ -3864,6 +3864,219 @@ static void test_HeapSummary(void)
     HeapDestroy( heap );
 }
 
+static void test_fragmented_medium_heap(void)
+{
+    static const SIZE_T sizes[] = { 0x9000, 0xb400, 0xe800, 0x12000, 0x19000, 0x24000 };
+    const SIZE_T align = 2 * sizeof(void *);
+    HANDLE heap;
+    void *ptrs[64];
+    void *large_p, *p;
+    SIZE_T i, j, sz;
+    BOOL ret;
+
+    heap = HeapCreate( 0, 0, 0 );
+    ok( heap != NULL, "HeapCreate failed, error %lu\n", GetLastError() );
+
+    for (i = 0; i < ARRAY_SIZE(ptrs); i++)
+    {
+        sz = sizes[i % ARRAY_SIZE(sizes)];
+        ptrs[i] = HeapAlloc( heap, 0, sz );
+        ok( ptrs[i] != NULL, "HeapAlloc(%#Ix) failed\n", sz );
+        ok( ((ULONG_PTR)ptrs[i] % align) == 0, "misaligned ptr %p\n", ptrs[i] );
+        memset( ptrs[i], (unsigned char)(0x55 ^ i), sz );
+    }
+
+    ret = HeapValidate( heap, 0, NULL );
+    ok( ret, "HeapValidate failed after medium allocations\n" );
+
+    /* Create holes across multiple free-list buckets */
+    for (i = 0; i < ARRAY_SIZE(ptrs); i += 2)
+    {
+        ret = HeapFree( heap, 0, ptrs[i] );
+        ok( ret, "HeapFree failed\n" );
+        ptrs[i] = NULL;
+    }
+
+    ret = HeapValidate( heap, 0, NULL );
+    ok( ret, "HeapValidate failed after freeing alternating blocks\n" );
+
+    /* Reallocate into fragmented buckets with HEAP_ZERO_MEMORY and odd sizes */
+    for (i = 0; i < ARRAY_SIZE(ptrs); i += 2)
+    {
+        unsigned char *bytes;
+        sz = sizes[(i + 3) % ARRAY_SIZE(sizes)] + 13;
+        ptrs[i] = HeapAlloc( heap, HEAP_ZERO_MEMORY, sz );
+        ok( ptrs[i] != NULL, "HeapAlloc(HEAP_ZERO_MEMORY, %#Ix) failed\n", sz );
+        ok( ((ULONG_PTR)ptrs[i] % align) == 0, "misaligned ptr %p\n", ptrs[i] );
+        ok( HeapSize( heap, 0, ptrs[i] ) == sz, "unexpected HeapSize %#Ix != %#Ix\n",
+            HeapSize( heap, 0, ptrs[i] ), sz );
+        bytes = ptrs[i];
+        for (j = 0; j < sz; j += 251)
+        {
+            if (bytes[j]) break;
+        }
+        ok( j >= sz && bytes[sz - 1] == 0, "HEAP_ZERO_MEMORY buffer not zeroed at %#Ix\n", j );
+        memset( ptrs[i], (unsigned char)(0xa5 ^ i), sz );
+    }
+
+    /* Verify odd-indexed surviving blocks were untouched */
+    for (i = 1; i < ARRAY_SIZE(ptrs); i += 2)
+    {
+        unsigned char *bytes = ptrs[i];
+        unsigned char expect = (unsigned char)(0x55 ^ i);
+        sz = sizes[i % ARRAY_SIZE(sizes)];
+        ok( bytes[0] == expect && bytes[sz - 1] == expect,
+            "block %Iu corrupted (got %#x/%#x, expected %#x)\n", i, bytes[0], bytes[sz - 1], expect );
+    }
+
+    /* Exercise large block allocation + zeroing + HeapSize */
+    large_p = HeapAlloc( heap, HEAP_ZERO_MEMORY, 0x140000 );
+    ok( large_p != NULL, "large HeapAlloc failed\n" );
+    ok( ((ULONG_PTR)large_p % align) == 0, "misaligned large ptr %p\n", large_p );
+    ok( HeapSize( heap, 0, large_p ) == 0x140000, "unexpected large HeapSize %#Ix\n",
+        HeapSize( heap, 0, large_p ) );
+    ok( ((unsigned char *)large_p)[0] == 0 && ((unsigned char *)large_p)[0x13ffff] == 0,
+        "large block not zeroed\n" );
+    ret = HeapFree( heap, 0, large_p );
+    ok( ret, "large HeapFree failed\n" );
+
+    /* Exercise HeapReAlloc across buckets */
+    p = HeapReAlloc( heap, HEAP_ZERO_MEMORY, ptrs[0], 0x30000 );
+    ok( p != NULL, "HeapReAlloc grow failed\n" );
+    ptrs[0] = p;
+    ok( HeapSize( heap, 0, ptrs[0] ) == 0x30000, "unexpected grown HeapSize\n" );
+
+    for (i = 0; i < ARRAY_SIZE(ptrs); i++)
+    {
+        ret = HeapFree( heap, 0, ptrs[i] );
+        ok( ret, "final HeapFree(%Iu) failed\n", i );
+    }
+
+    ret = HeapValidate( heap, 0, NULL );
+    ok( ret, "HeapValidate failed after freeing all blocks\n" );
+
+    ret = HeapDestroy( heap );
+    ok( ret, "HeapDestroy failed\n" );
+}
+
+struct lfh_mt_ctx
+{
+    HANDLE heap;
+    void **slots;
+    SIZE_T *sizes;
+    unsigned int count;
+    unsigned int seed;
+    LONG failures;
+};
+
+static DWORD WINAPI lfh_producer_thread( void *arg )
+{
+    static const SIZE_T lfh_sizes[] = { 16, 48, 96, 256, 1024, 4096, 8000, 16384 };
+    const SIZE_T align = 2 * sizeof(void *);
+    struct lfh_mt_ctx *ctx = arg;
+    unsigned int i;
+
+    for (i = 0; i < ctx->count; i++)
+    {
+        SIZE_T sz = lfh_sizes[(i + ctx->seed) % ARRAY_SIZE(lfh_sizes)];
+        unsigned char *p = HeapAlloc( ctx->heap, HEAP_ZERO_MEMORY, sz );
+        unsigned char tag = (unsigned char)((i + ctx->seed) & 0xff);
+
+        if (!p || ((ULONG_PTR)p % align) != 0 || HeapSize( ctx->heap, 0, p ) != sz ||
+            p[0] != 0 || p[sz - 1] != 0)
+        {
+            InterlockedIncrement( &ctx->failures );
+            if (p) HeapFree( ctx->heap, 0, p );
+            continue;
+        }
+        p[0] = tag;
+        p[sz - 1] = (unsigned char)~tag;
+        ctx->sizes[i] = sz;
+        ctx->slots[i] = p;
+    }
+    return 0;
+}
+
+static DWORD WINAPI lfh_consumer_thread( void *arg )
+{
+    struct lfh_mt_ctx *ctx = arg;
+    unsigned int i;
+
+    for (i = 0; i < ctx->count; i++)
+    {
+        unsigned char *p = ctx->slots[i];
+        SIZE_T sz = ctx->sizes[i];
+        unsigned char tag = (unsigned char)((i + ctx->seed) & 0xff);
+
+        if (!p) continue;
+        if (HeapSize( ctx->heap, 0, p ) != sz || p[0] != tag || p[sz - 1] != (unsigned char)~tag)
+            InterlockedIncrement( &ctx->failures );
+        if (!HeapFree( ctx->heap, 0, p ))
+            InterlockedIncrement( &ctx->failures );
+        ctx->slots[i] = NULL;
+    }
+    return 0;
+}
+
+static void test_lfh_multithreaded(void)
+{
+    enum { THREADS = 4, PER_THREAD = 256 };
+    HANDLE heaps[2];
+    unsigned int h, i;
+    ULONG compat = 2;
+    BOOL ret;
+
+    heaps[0] = GetProcessHeap();
+    heaps[1] = HeapCreate( 0, 0, 0 );
+    ok( heaps[1] != NULL, "HeapCreate failed\n" );
+    if (pHeapSetInformation)
+        pHeapSetInformation( heaps[1], HeapCompatibilityInformation, &compat, sizeof(compat) );
+
+    for (h = 0; h < ARRAY_SIZE(heaps); h++)
+    {
+        struct lfh_mt_ctx ctx[THREADS];
+        HANDLE producers[THREADS], consumers[THREADS];
+        void *slots[THREADS][PER_THREAD];
+        SIZE_T sizes[THREADS][PER_THREAD];
+
+        memset( slots, 0, sizeof(slots) );
+        memset( sizes, 0, sizeof(sizes) );
+
+        for (i = 0; i < THREADS; i++)
+        {
+            ctx[i].heap = heaps[h];
+            ctx[i].slots = slots[i];
+            ctx[i].sizes = sizes[i];
+            ctx[i].count = PER_THREAD;
+            ctx[i].seed = i * 3 + h;
+            ctx[i].failures = 0;
+            producers[i] = CreateThread( NULL, 0, lfh_producer_thread, &ctx[i], 0, NULL );
+            ok( producers[i] != NULL, "CreateThread producer %u failed\n", i );
+        }
+        WaitForMultipleObjects( THREADS, producers, TRUE, INFINITE );
+        for (i = 0; i < THREADS; i++) CloseHandle( producers[i] );
+
+        /* Free every producer's blocks on a distinct consumer thread */
+        for (i = 0; i < THREADS; i++)
+        {
+            consumers[i] = CreateThread( NULL, 0, lfh_consumer_thread, &ctx[(i + 1) % THREADS], 0, NULL );
+            ok( consumers[i] != NULL, "CreateThread consumer %u failed\n", i );
+        }
+        WaitForMultipleObjects( THREADS, consumers, TRUE, INFINITE );
+        for (i = 0; i < THREADS; i++)
+        {
+            CloseHandle( consumers[i] );
+            ok( ctx[i].failures == 0, "heap %u thread %u recorded %ld failures\n", h, i, ctx[i].failures );
+        }
+
+        ret = HeapValidate( heaps[h], 0, NULL );
+        ok( ret, "HeapValidate failed for heap %u after multithreaded LFH test\n", h );
+    }
+
+    ret = HeapDestroy( heaps[1] );
+    ok( ret, "HeapDestroy failed\n" );
+}
+
 START_TEST(heap)
 {
     int argc;
@@ -3885,6 +4098,8 @@ START_TEST(heap)
     test_GetPhysicallyInstalledSystemMemory();
     test_GlobalMemoryStatus();
     test_HeapSummary();
+    test_fragmented_medium_heap();
+    test_lfh_multithreaded();
     test_heap_tail_zeroing( 0 );
 
     if (pRtlGetNtGlobalFlags)

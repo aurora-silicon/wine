@@ -1094,13 +1094,13 @@ static BOOL add_fd_to_cache( HANDLE handle, int fd, enum server_fd_type type,
 
     if (!fd_cache[entry])  /* do we need to allocate a new block of entries? */
     {
-        if (!entry) fd_cache[0] = fd_cache_initial_block;
+        if (!entry) __atomic_store_n( &fd_cache[0], fd_cache_initial_block, __ATOMIC_RELEASE );
         else
         {
             void *ptr = anon_mmap_alloc( FD_CACHE_BLOCK_SIZE * sizeof(union fd_cache_entry),
                                          PROT_READ | PROT_WRITE );
             if (ptr == MAP_FAILED) return FALSE;
-            fd_cache[entry] = ptr;
+            __atomic_store_n( &fd_cache[entry], ptr, __ATOMIC_RELEASE );
         }
     }
 
@@ -1122,11 +1122,17 @@ static inline NTSTATUS get_cached_fd( HANDLE handle, int *fd, enum server_fd_typ
                                       unsigned int *access, unsigned int *options )
 {
     unsigned int entry, idx = handle_to_index( handle, &entry );
-    union fd_cache_entry cache;
+    union fd_cache_entry *block, cache;
 
-    if (entry >= FD_CACHE_ENTRIES || !fd_cache[entry]) return STATUS_INVALID_HANDLE;
+    if (entry >= FD_CACHE_ENTRIES ||
+        !(block = __atomic_load_n( &fd_cache[entry], __ATOMIC_ACQUIRE )))
+        return STATUS_INVALID_HANDLE;
 
-    cache.data = InterlockedCompareExchange64( &fd_cache[entry][idx].data, 0, 0 );
+#if defined(__x86_64__) || defined(__aarch64__) || defined(_WIN64)
+    cache.data = __atomic_load_n( &block[idx].data, __ATOMIC_ACQUIRE );
+#else
+    cache.data = InterlockedCompareExchange64( &block[idx].data, 0, 0 );
+#endif
     if (!cache.data) return STATUS_INVALID_HANDLE;
 
     /* if fd type is invalid, fd stores an error value */
@@ -1146,12 +1152,14 @@ static inline NTSTATUS get_cached_fd( HANDLE handle, int *fd, enum server_fd_typ
 static int remove_fd_from_cache( HANDLE handle )
 {
     unsigned int entry, idx = handle_to_index( handle, &entry );
+    union fd_cache_entry *block;
     int fd = -1;
 
-    if (entry < FD_CACHE_ENTRIES && fd_cache[entry])
+    if (entry < FD_CACHE_ENTRIES &&
+        (block = __atomic_load_n( &fd_cache[entry], __ATOMIC_ACQUIRE )))
     {
         union fd_cache_entry cache;
-        cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, 0 );
+        cache.data = interlocked_xchg64( &block[idx].data, 0 );
         if (cache.s.type != FD_TYPE_INVALID) fd = cache.s.fd - 1;
     }
 

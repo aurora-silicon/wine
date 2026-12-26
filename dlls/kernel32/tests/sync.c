@@ -1944,6 +1944,13 @@ static struct
 } unaligned_cv;
 #pragma pack(pop)
 
+#ifdef _WIN64
+static struct
+{
+    ULONG words[8];
+} DECLSPEC_ALIGN(16) pack4_cv;
+#endif
+
 /* Sequence of wake/sleep to check boundary conditions:
  * 0: init
  * 1: producer emits a WakeConditionVariable without consumer waiting.
@@ -1983,6 +1990,8 @@ static DWORD WINAPI condvar_base_producer(void *arg)
     while (condvar_seq < 6) Sleep(1);
     EnterCriticalSection (&condvar_crit);
     pWakeAllConditionVariable(cv);
+    /* Reuse the storage before the notified thread can reacquire the lock. */
+    if (cv == &aligned_cv) cv->Ptr = &condvar_crit;
     LeaveCriticalSection (&condvar_crit);
 
     while (condvar_seq < 8) Sleep(1);
@@ -1998,6 +2007,7 @@ static DWORD WINAPI condvar_base_producer(void *arg)
     while (condvar_seq < 9) Sleep(1);
     pAcquireSRWLockExclusive(&condvar_srwlock);
     pWakeConditionVariable(cv);
+    if (cv == &aligned_cv) cv->Ptr = &condvar_srwlock;
     pReleaseSRWLockExclusive(&condvar_srwlock);
 
     while (condvar_seq < 10) Sleep(1);
@@ -2052,6 +2062,11 @@ static DWORD WINAPI condvar_base_consumer(void *arg)
     EnterCriticalSection (&condvar_crit);
     condvar_seq = 6;
     ret = pSleepConditionVariableCS(cv, &condvar_crit, 200);
+    if (cv == &aligned_cv)
+    {
+        ok(cv->Ptr == &condvar_crit, "Waiter changed reused storage to %p.\n", cv->Ptr);
+        pInitializeConditionVariable(cv);
+    }
     LeaveCriticalSection (&condvar_crit);
     ok (ret, "SleepConditionVariableCS should return TRUE on good wakeall\n");
     condvar_seq = 7;
@@ -2079,6 +2094,11 @@ static DWORD WINAPI condvar_base_consumer(void *arg)
     pAcquireSRWLockExclusive(&condvar_srwlock);
     condvar_seq = 9;
     ret = pSleepConditionVariableSRW(cv, &condvar_srwlock, 200, 0);
+    if (cv == &aligned_cv)
+    {
+        ok(cv->Ptr == &condvar_srwlock, "Waiter changed reused storage to %p.\n", cv->Ptr);
+        pInitializeConditionVariable(cv);
+    }
     pReleaseSRWLockExclusive(&condvar_srwlock);
     ok (ret, "pSleepConditionVariableSRW should return TRUE on good wake\n");
 
@@ -3485,6 +3505,29 @@ START_TEST(sync)
     test_initonce();
     test_condvars_base(&aligned_cv);
     test_condvars_base(&unaligned_cv.cv);
+#ifdef _WIN64
+    if (pInitializeConditionVariable)
+    {
+        /* Exercise 4-byte-aligned (mod 16 == 4 and 12) condition variables so
+         * 64-bit waiter tracking safely falls back without faulting or
+         * clobbering adjacent fields. */
+        ok(((ULONG_PTR)&pack4_cv.words[1] & 15) == 4, "unexpected alignment %p\n", &pack4_cv.words[1]);
+        ok(((ULONG_PTR)&pack4_cv.words[3] & 15) == 12, "unexpected alignment %p\n", &pack4_cv.words[3]);
+        pack4_cv.words[0] = 0x11223344;
+        pack4_cv.words[3] = 0x55667788;
+        pInitializeConditionVariable((CONDITION_VARIABLE *)(void *)&pack4_cv.words[1]);
+        test_condvars_base((CONDITION_VARIABLE *)(void *)&pack4_cv.words[1]);
+        ok(pack4_cv.words[0] == 0x11223344, "pack4_cv.words[0] clobbered: %#lx\n", pack4_cv.words[0]);
+        ok(pack4_cv.words[3] == 0x55667788, "pack4_cv.words[3] clobbered: %#lx\n", pack4_cv.words[3]);
+
+        pack4_cv.words[2] = 0xdeadbeef;
+        pack4_cv.words[5] = 0x99aabbcc;
+        pInitializeConditionVariable((CONDITION_VARIABLE *)(void *)&pack4_cv.words[3]);
+        test_condvars_base((CONDITION_VARIABLE *)(void *)&pack4_cv.words[3]);
+        ok(pack4_cv.words[2] == 0xdeadbeef, "pack4_cv.words[2] clobbered: %#lx\n", pack4_cv.words[2]);
+        ok(pack4_cv.words[5] == 0x99aabbcc, "pack4_cv.words[5] clobbered: %#lx\n", pack4_cv.words[5]);
+    }
+#endif
     test_condvars_consumer_producer();
     test_srwlock_base(&aligned_srwlock);
     test_srwlock_shared_waiters(&aligned_srwlock);

@@ -7414,6 +7414,131 @@ static void test_file_map_large_size(void)
     DeleteFileA(source);
 }
 
+static void test_scatter_gather_and_info(void)
+{
+    enum { PAGE_COUNT = 80 };
+    char temp_path[MAX_PATH], filename[MAX_PATH], alt_case[MAX_PATH], missing[MAX_PATH + 32];
+    FILE_STANDARD_INFORMATION std_info;
+    FILE_INTERNAL_INFORMATION int_info;
+    FILE_END_OF_FILE_INFORMATION eof_info;
+    FILE_SEGMENT_ELEMENT segs[PAGE_COUNT + 1];
+    SYSTEM_INFO si;
+    OVERLAPPED ov;
+    IO_STATUS_BLOCK io;
+    HANDLE hfile, hcheck;
+    NTSTATUS status;
+    unsigned char *src, *dst;
+    DWORD page_size, total_bytes, bytes, i, ret;
+    BOOL ok_ret;
+
+    GetSystemInfo( &si );
+    page_size = si.dwPageSize;
+    total_bytes = page_size * PAGE_COUNT;
+
+    ret = GetTempPathA( MAX_PATH, temp_path );
+    ok( !!ret, "GetTempPathA failed error %lu\n", GetLastError() );
+    ret = GetTempFileNameA( temp_path, "sgt", 0, filename );
+    ok( !!ret, "GetTempFileNameA failed error %lu\n", GetLastError() );
+
+    src = VirtualAlloc( NULL, total_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE );
+    dst = VirtualAlloc( NULL, total_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE );
+    ok( src != NULL && dst != NULL, "VirtualAlloc failed\n" );
+
+    for (i = 0; i < PAGE_COUNT; i++)
+    {
+        memset( src + i * page_size, (unsigned char)(0x21 + (i % 90)), page_size );
+        src[i * page_size] = (unsigned char)i;
+        src[(i + 1) * page_size - 1] = (unsigned char)(0xff - i);
+    }
+
+    hfile = CreateFileA( filename, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, NULL );
+    ok( hfile != INVALID_HANDLE_VALUE, "CreateFileA failed error %lu\n", GetLastError() );
+
+    /* Mix contiguous runs (first 16 pages) and reversed discontiguous pages (crossing 64-iovec boundary) */
+    memset( segs, 0, sizeof(segs) );
+    for (i = 0; i < 16; i++)
+        segs[i].Buffer = src + i * page_size;
+    for (i = 16; i < PAGE_COUNT; i++)
+        segs[i].Buffer = src + (PAGE_COUNT - 1 - (i - 16)) * page_size;
+
+    memset( &ov, 0, sizeof(ov) );
+    ov.hEvent = CreateEventA( NULL, TRUE, FALSE, NULL );
+    ok( ov.hEvent != NULL, "CreateEventA failed\n" );
+
+    ok_ret = WriteFileGather( hfile, segs, total_bytes, NULL, &ov );
+    ok( ok_ret || GetLastError() == ERROR_IO_PENDING, "WriteFileGather failed error %lu\n", GetLastError() );
+    ok_ret = GetOverlappedResult( hfile, &ov, &bytes, TRUE );
+    ok( ok_ret && bytes == total_bytes, "WriteFileGather bytes %lu != %lu (err %lu)\n",
+        bytes, total_bytes, GetLastError() );
+
+    /* Verify fast-path fstat info classes match the written size */
+    memset( &std_info, 0xaa, sizeof(std_info) );
+    status = pNtQueryInformationFile( hfile, &io, &std_info, sizeof(std_info), FileStandardInformation );
+    ok( status == STATUS_SUCCESS, "FileStandardInformation failed %#lx\n", status );
+    ok( std_info.EndOfFile.QuadPart == total_bytes, "unexpected EndOfFile %s\n",
+        wine_dbgstr_longlong( std_info.EndOfFile.QuadPart ) );
+    ok( !std_info.Directory, "expected regular file\n" );
+    ok( std_info.NumberOfLinks >= 1, "unexpected NumberOfLinks %lu\n", std_info.NumberOfLinks );
+
+    memset( &int_info, 0, sizeof(int_info) );
+    status = pNtQueryInformationFile( hfile, &io, &int_info, sizeof(int_info), FileInternalInformation );
+    ok( status == STATUS_SUCCESS, "FileInternalInformation failed %#lx\n", status );
+    ok( int_info.IndexNumber.QuadPart != 0, "expected non-zero IndexNumber\n" );
+
+    memset( &eof_info, 0xaa, sizeof(eof_info) );
+    status = pNtQueryInformationFile( hfile, &io, &eof_info, sizeof(eof_info), FileEndOfFileInformation );
+    ok( status == STATUS_SUCCESS, "FileEndOfFileInformation failed %#lx\n", status );
+    ok( eof_info.EndOfFile.QuadPart == total_bytes, "unexpected FileEndOfFileInformation %s\n",
+        wine_dbgstr_longlong( eof_info.EndOfFile.QuadPart ) );
+
+    /* Read back into reversed destination segments and compare every page */
+    memset( segs, 0, sizeof(segs) );
+    for (i = 0; i < PAGE_COUNT; i++)
+        segs[i].Buffer = dst + (PAGE_COUNT - 1 - i) * page_size;
+    ResetEvent( ov.hEvent );
+    ov.Offset = 0;
+    ov.OffsetHigh = 0;
+
+    ok_ret = ReadFileScatter( hfile, segs, total_bytes, NULL, &ov );
+    ok( ok_ret || GetLastError() == ERROR_IO_PENDING, "ReadFileScatter failed error %lu\n", GetLastError() );
+    ok_ret = GetOverlappedResult( hfile, &ov, &bytes, TRUE );
+    ok( ok_ret && bytes == total_bytes, "ReadFileScatter bytes %lu != %lu (err %lu)\n",
+        bytes, total_bytes, GetLastError() );
+
+    for (i = 0; i < PAGE_COUNT; i++)
+    {
+        unsigned int src_idx = (i < 16) ? i : (PAGE_COUNT - 1 - (i - 16));
+        unsigned char *expected = src + src_idx * page_size;
+        unsigned char *actual = dst + (PAGE_COUNT - 1 - i) * page_size;
+        ok( !memcmp( actual, expected, page_size ), "scatter/gather mismatch on page %lu\n", i );
+    }
+
+    CloseHandle( ov.hEvent );
+    CloseHandle( hfile );
+
+    /* Exercise case-insensitive lookup & negative lookup path */
+    strcpy( alt_case, filename );
+    for (i = strlen( temp_path ); alt_case[i]; i++)
+    {
+        if (alt_case[i] >= 'a' && alt_case[i] <= 'z') alt_case[i] -= 'a' - 'A';
+        else if (alt_case[i] >= 'A' && alt_case[i] <= 'Z') alt_case[i] += 'a' - 'A';
+    }
+    hcheck = CreateFileA( alt_case, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( hcheck != INVALID_HANDLE_VALUE, "case-insensitive CreateFileA(%s) failed error %lu\n",
+        alt_case, GetLastError() );
+    if (hcheck != INVALID_HANDLE_VALUE) CloseHandle( hcheck );
+
+    snprintf( missing, sizeof(missing), "%s_nonexistent_probe_999", filename );
+    hcheck = CreateFileA( missing, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL );
+    ok( hcheck == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND,
+        "negative lookup returned %p err %lu\n", hcheck, GetLastError() );
+
+    VirtualFree( dst, 0, MEM_RELEASE );
+    VirtualFree( src, 0, MEM_RELEASE );
+    DeleteFileA( filename );
+}
+
 START_TEST(file)
 {
     HMODULE hkernel32 = GetModuleHandleA("kernel32.dll");
@@ -7499,4 +7624,5 @@ START_TEST(file)
     test_mailslot_name();
     test_reparse_points();
     test_file_map_large_size();
+    test_scatter_gather_and_info();
 }

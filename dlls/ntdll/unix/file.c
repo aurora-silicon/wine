@@ -50,6 +50,9 @@
 # include <sys/syscall.h>
 #endif
 #include <sys/socket.h>
+#ifdef HAVE_SYS_UIO_H
+# include <sys/uio.h>
+#endif
 #include <sys/time.h>
 #include <sys/ioctl.h>
 #ifdef HAVE_SYS_ATTR_H
@@ -1246,6 +1249,25 @@ done:
 }
 #endif
 
+#ifdef __linux__
+static BOOLEAN get_dir_case_sensitivity_fd( int fd )
+{
+    struct statfs stfs;
+    struct stat st;
+    int flags;
+
+    if (ioctl( fd, EXT2_IOC_GETFLAGS, &flags ) != -1 && (flags & EXT4_CASEFOLD_FL))
+        return FALSE;
+
+    if (fstatfs( fd, &stfs ) == 0 &&                          /* CIOPFS is case insensitive.  Instead of */
+        stfs.f_type == 0x65735546 /* FUSE_SUPER_MAGIC */ &&   /* parsing mtab to discover if the FUSE FS */
+        fstatat( fd, ".ciopfs", &st, AT_NO_AUTOMOUNT ) == 0)  /* is CIOPFS, look for .ciopfs in the dir. */
+        return FALSE;
+
+    return TRUE;
+}
+#endif
+
 /***********************************************************************
  *           get_dir_case_sensitivity_stat
  *
@@ -1304,25 +1326,13 @@ static BOOLEAN get_dir_case_sensitivity_stat( int root_fd, const char *dir )
     return TRUE;
 
 #elif defined(__linux__)
-    BOOLEAN sens = TRUE;
-    struct statfs stfs;
-    struct stat st;
-    int fd, flags;
+    BOOLEAN sens;
+    int fd;
 
     if ((fd = openat( root_fd, dir, O_RDONLY | O_NONBLOCK )) == -1)
         return TRUE;
 
-    if (ioctl( fd, EXT2_IOC_GETFLAGS, &flags ) != -1 && (flags & EXT4_CASEFOLD_FL))
-    {
-        sens = FALSE;
-    }
-    else if (fstatfs( fd, &stfs ) == 0 &&                          /* CIOPFS is case insensitive.  Instead of */
-             stfs.f_type == 0x65735546 /* FUSE_SUPER_MAGIC */ &&   /* parsing mtab to discover if the FUSE FS */
-             fstatat( fd, ".ciopfs", &st, AT_NO_AUTOMOUNT ) == 0)  /* is CIOPFS, look for .ciopfs in the dir. */
-    {
-        sens = FALSE;
-    }
-
+    sens = get_dir_case_sensitivity_fd( fd );
     close( fd );
     return sens;
 #else
@@ -1671,11 +1681,37 @@ static BOOL fd_is_mount_point( int fd, const struct stat *st )
 static unsigned int server_get_unix_name( HANDLE handle, char **unix_name );
 
 
+/* Query XATTR_REPARSE without allocating a 16 KiB stack buffer unless reparse_tag is requested. */
+static BOOL DECLSPEC_NOINLINE fd_read_reparse_xattr( int fd, ULONG *reparse_tag )
+{
+    char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    int attr_len = xattr_fget( fd, XATTR_REPARSE, buffer, sizeof(buffer) );
+
+    if (attr_len >= 0 && (size_t)attr_len >= sizeof(ULONG))
+    {
+        memcpy( reparse_tag, buffer, sizeof(ULONG) );
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL DECLSPEC_NOINLINE path_read_reparse_xattr( const char *path, ULONG *reparse_tag )
+{
+    char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    int attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
+
+    if (attr_len >= 0 && (size_t)attr_len >= sizeof(ULONG))
+    {
+        memcpy( reparse_tag, buffer, sizeof(ULONG) );
+        return TRUE;
+    }
+    return FALSE;
+}
+
 /* get the stat info and file attributes for a file (by file descriptor) */
 static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
                              struct stat *st, ULONG *attr, ULONG *reparse_tag )
 {
-    char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
     char attr_data[65];
     int attr_len, ret;
 
@@ -1694,11 +1730,16 @@ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
         }
     }
 
-    attr_len = xattr_fget( fd, XATTR_REPARSE, buffer, sizeof(buffer) );
-    if (attr_len >= 0 && attr_len >= sizeof(ULONG))
+    if (reparse_tag)
     {
-        *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
-        if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
+        if (fd_read_reparse_xattr( fd, reparse_tag ))
+            *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+    }
+    else
+    {
+        attr_len = xattr_fget( fd, XATTR_REPARSE, NULL, 0 );
+        if (attr_len >= 0 && (size_t)attr_len >= sizeof(ULONG))
+            *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
     }
 
     attr_len = xattr_fget( fd, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
@@ -1795,7 +1836,6 @@ static NTSTATUS fd_set_file_info( int fd, HANDLE handle, UINT attr, BOOL force_s
 /* get the stat info and file attributes for a file (by name) */
 static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG *reparse_tag )
 {
-    char buffer[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
     size_t len = strlen( path );
     char *parent_path;
     char attr_data[65];
@@ -1843,11 +1883,16 @@ static int get_file_info( const char *path, struct stat *st, ULONG *attr, ULONG 
     }
     *attr |= get_file_attributes( st );
 
-    attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
-    if (attr_len >= 0 && attr_len >= sizeof(ULONG))
+    if (reparse_tag)
     {
-        *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
-        if (reparse_tag) memcpy( reparse_tag, buffer, sizeof(ULONG) );
+        if (path_read_reparse_xattr( path, reparse_tag ))
+            *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
+    }
+    else
+    {
+        attr_len = xattr_get( path, XATTR_REPARSE, NULL, 0 );
+        if (attr_len >= 0 && (size_t)attr_len >= sizeof(ULONG))
+            *attr |= FILE_ATTRIBUTE_REPARSE_POINT;
     }
 
     attr_len = xattr_get( path, SAMBA_XATTR_DOS_ATTRIB, attr_data, sizeof(attr_data)-1 );
@@ -3034,22 +3079,62 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
 }
 
 
+/* Fast case-insensitive match for pure-ASCII WCHAR target against a UTF-8 dirent name.
+ * Returns: 1 = matches name, 2 = matches name + '?', 0 = no match (sets *has_non_ascii if a
+ * non-ASCII byte is reached before a mismatch so caller falls back to full Unicode matching). */
+static inline int ascii_match_dir_entry( const char *dname, const WCHAR *name, int length,
+                                         BOOL *has_non_ascii )
+{
+    const unsigned char *p = (const unsigned char *)dname;
+    int i;
+
+    for (i = 0; i < length; i++)
+    {
+        unsigned char c = p[i];
+        WCHAR w;
+
+        if (!c) return 0;
+        if (c >= 0x80)
+        {
+            *has_non_ascii = TRUE;
+            return 0;
+        }
+        w = name[i];
+        if (c != w)
+        {
+            unsigned char cu = (c >= 'a' && c <= 'z') ? (c - 'a' + 'A') : c;
+            unsigned char wu = (w >= 'a' && w <= 'z') ? (unsigned char)(w - 'a' + 'A') : (unsigned char)w;
+            if (cu != wu) return 0;
+        }
+    }
+    if (p[length] == 0) return 1;
+    if (p[length] == '?' && p[length + 1] == 0) return 2;
+    return 0;
+}
+
+
 /***********************************************************************
  *           find_file_in_dir
  *
  * Find a file in a directory the hard way, by doing a case-insensitive search.
+ * Also probes for a Wine reparse-point entry (name + '?') in the same pass,
+ * setting *is_reparse = TRUE if only the reparse entry exists.
  * The file found is appended to unix_name at pos.
  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
  */
 static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
-                                  BOOLEAN check_case )
+                                  BOOLEAN check_case, BOOL *is_reparse )
 {
-    WCHAR buffer[MAX_DIR_ENTRY_LEN];
+    WCHAR buffer[MAX_DIR_ENTRY_LEN + 1];
+    char reparse_match[MAX_DIR_ENTRY_LEN + 1];
     BOOLEAN is_name_8_dot_3;
+    BOOL name_is_ascii = TRUE, found_reparse = FALSE;
     DIR *dir;
     struct dirent *de;
     struct stat st;
-    int fd, ret;
+    int fd, ret, i;
+
+    *is_reparse = FALSE;
 
     /* try a shortcut for this directory */
 
@@ -3060,7 +3145,21 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         unix_name[pos + ret] = 0;
         if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
     }
-    if (check_case) goto not_found;  /* we want an exact match */
+    if (check_case)
+    {
+        /* Exact match only: check for reparse point (name + '?') without a directory scan */
+        if (ret >= 0 && ret < MAX_DIR_ENTRY_LEN)
+        {
+            unix_name[pos + ret] = '?';
+            unix_name[pos + ret + 1] = 0;
+            if (!fstatat( root_fd, unix_name, &st, 0 ))
+            {
+                *is_reparse = TRUE;
+                return STATUS_SUCCESS;
+            }
+        }
+        goto not_found;
+    }
 
     if (pos > 1) unix_name[pos - 1] = 0;
     else unix_name[1] = 0;  /* keep the initial slash */
@@ -3072,79 +3171,161 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
 #endif
 
-    if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
+#ifdef __linux__
+    if ((fd = openat( root_fd, unix_name, O_RDONLY | O_DIRECTORY | O_NONBLOCK )) == -1)
+        return errno_to_status( errno );
 
-    /* now look for it through the directory */
+    if (!is_name_8_dot_3 && !get_dir_case_sensitivity_fd( fd ))
+    {
+        char reparse_utf8[MAX_DIR_ENTRY_LEN + 2];
+        int rlen = ntdll_wcstoumbs( name, length, reparse_utf8, MAX_DIR_ENTRY_LEN, TRUE );
+        if (rlen >= 0 && rlen < MAX_DIR_ENTRY_LEN)
+        {
+            reparse_utf8[rlen] = '?';
+            reparse_utf8[rlen + 1] = 0;
+            if (!fstatat( fd, reparse_utf8, &st, 0 ))
+            {
+                close( fd );
+                unix_name[pos - 1] = '/';
+                memcpy( unix_name + pos, reparse_utf8, rlen + 2 );
+                *is_reparse = TRUE;
+                return STATUS_SUCCESS;
+            }
+        }
+        close( fd );
+        goto not_found;
+    }
 
 #ifdef VFAT_IOCTL_READDIR_BOTH
     if (is_name_8_dot_3)
     {
-        int fd = openat( root_fd, unix_name, O_RDONLY | O_DIRECTORY );
-        if (fd != -1)
-        {
-            KERNEL_DIRENT kde[2];
+        KERNEL_DIRENT kde[2];
 
-            if (ioctl( fd, VFAT_IOCTL_READDIR_BOTH, (long)kde ) != -1)
+        if (ioctl( fd, VFAT_IOCTL_READDIR_BOTH, (long)kde ) != -1)
+        {
+            unix_name[pos - 1] = '/';
+            while (kde[0].d_reclen)
             {
-                unix_name[pos - 1] = '/';
-                while (kde[0].d_reclen)
+                if (kde[1].d_name[0])
                 {
-                    if (kde[1].d_name[0])
-                    {
-                        ret = ntdll_umbstowcs( kde[1].d_name, strlen(kde[1].d_name),
-                                               buffer, MAX_DIR_ENTRY_LEN );
-                        if (ret == length && !wcsnicmp( buffer, name, ret ))
-                        {
-                            strcpy( unix_name + pos, kde[1].d_name );
-                            close( fd );
-                            return STATUS_SUCCESS;
-                        }
-                    }
-                    ret = ntdll_umbstowcs( kde[0].d_name, strlen(kde[0].d_name),
+                    ret = ntdll_umbstowcs( kde[1].d_name, strlen(kde[1].d_name),
                                            buffer, MAX_DIR_ENTRY_LEN );
                     if (ret == length && !wcsnicmp( buffer, name, ret ))
                     {
-                        strcpy( unix_name + pos,
-                                kde[1].d_name[0] ? kde[1].d_name : kde[0].d_name );
+                        strcpy( unix_name + pos, kde[1].d_name );
                         close( fd );
                         return STATUS_SUCCESS;
                     }
-                    if (ioctl( fd, VFAT_IOCTL_READDIR_BOTH, (long)kde ) == -1)
-                    {
-                        close( fd );
-                        goto not_found;
-                    }
                 }
-                /* if that did not work, restore previous state of unix_name */
-                unix_name[pos - 1] = 0;
+                ret = ntdll_umbstowcs( kde[0].d_name, strlen(kde[0].d_name),
+                                       buffer, MAX_DIR_ENTRY_LEN );
+                if (ret == length && !wcsnicmp( buffer, name, ret ))
+                {
+                    strcpy( unix_name + pos,
+                            kde[1].d_name[0] ? kde[1].d_name : kde[0].d_name );
+                    close( fd );
+                    return STATUS_SUCCESS;
+                }
+                if (ioctl( fd, VFAT_IOCTL_READDIR_BOTH, (long)kde ) == -1)
+                {
+                    close( fd );
+                    goto not_found;
+                }
             }
-            close( fd );
+            /* rewind before falling through to fdopendir */
+            lseek( fd, 0, SEEK_SET );
+            if (pos > 1) unix_name[pos - 1] = 0;
+            else unix_name[1] = 0;
         }
-        /* fall through to normal handling */
     }
 #endif /* VFAT_IOCTL_READDIR_BOTH */
+#else /* !__linux__ */
+    if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name ))
+    {
+        char reparse_utf8[MAX_DIR_ENTRY_LEN + 2];
+        int rlen = ntdll_wcstoumbs( name, length, reparse_utf8, MAX_DIR_ENTRY_LEN, TRUE );
+        if (rlen >= 0 && rlen < MAX_DIR_ENTRY_LEN)
+        {
+            unix_name[pos - 1] = '/';
+            memcpy( unix_name + pos, reparse_utf8, rlen );
+            unix_name[pos + rlen] = '?';
+            unix_name[pos + rlen + 1] = 0;
+            if (!fstatat( root_fd, unix_name, &st, 0 ))
+            {
+                *is_reparse = TRUE;
+                return STATUS_SUCCESS;
+            }
+        }
+        goto not_found;
+    }
 
     if ((fd = openat( root_fd, unix_name, O_RDONLY )) == -1) return errno_to_status( errno );
+#endif /* __linux__ */
+
     if (!(dir = fdopendir( fd )))
     {
         close( fd );
         return errno_to_status( errno );
     }
 
+    for (i = 0; i < length; i++)
+    {
+        if (name[i] >= 0x80)
+        {
+            name_is_ascii = FALSE;
+            break;
+        }
+    }
+
     unix_name[pos - 1] = '/';
     while ((de = readdir( dir )))
     {
-        ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN );
+        if (name_is_ascii)
+        {
+            BOOL has_non_ascii = FALSE;
+            int m = ascii_match_dir_entry( de->d_name, name, length, &has_non_ascii );
+            if (m == 1)
+            {
+                if (length <= MAX_DIR_ENTRY_LEN)
+                {
+                    memcpy( unix_name + pos, de->d_name, length + 1 );
+                    closedir( dir );
+                    return STATUS_SUCCESS;
+                }
+            }
+            else if (m == 2)
+            {
+                if (!found_reparse && length < MAX_DIR_ENTRY_LEN)
+                {
+                    memcpy( reparse_match, de->d_name, length + 2 );
+                    found_reparse = TRUE;
+                }
+                continue;
+            }
+            if (!has_non_ascii && !is_name_8_dot_3) continue;
+        }
+
+        ret = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN + 1 );
         if (ret == length && !wcsnicmp( buffer, name, ret ))
         {
             strcpy( unix_name + pos, de->d_name );
             closedir( dir );
             return STATUS_SUCCESS;
         }
+        if (!found_reparse && ret == length + 1 && buffer[length] == '?' &&
+            !wcsnicmp( buffer, name, length ))
+        {
+            size_t dlen = strlen( de->d_name );
+            if (dlen <= MAX_DIR_ENTRY_LEN)
+            {
+                memcpy( reparse_match, de->d_name, dlen + 1 );
+                found_reparse = TRUE;
+            }
+        }
 
         if (!is_name_8_dot_3) continue;
 
-        if (!is_legal_8dot3_name( buffer, ret ))
+        if (ret <= MAX_DIR_ENTRY_LEN && !is_legal_8dot3_name( buffer, ret ))
         {
             WCHAR short_nameW[12];
             ret = hash_short_file_name( buffer, ret, short_nameW );
@@ -3157,6 +3338,13 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
         }
     }
     closedir( dir );
+
+    if (found_reparse)
+    {
+        strcpy( unix_name + pos, reparse_match );
+        *is_reparse = TRUE;
+        return STATUS_SUCCESS;
+    }
 
 not_found:
     unix_name[pos - 1] = 0;
@@ -3756,7 +3944,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
     while (name_len)
     {
         const WCHAR *end, *next;
-        WCHAR *reparse_name;
+        BOOL is_reparse = FALSE;
 
         end = name;
         while (end < name + name_len && *end != '\\') end++;
@@ -3774,33 +3962,22 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
             unix_name = *buffer = new_name;
         }
 
-        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix );
+        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, &is_reparse );
 
-        /* try to resolve it as a reparse point */
-        if (status == STATUS_OBJECT_NAME_NOT_FOUND && (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
+        /* resolve it if only a reparse-point entry (name + '?') matched */
+        if (status == STATUS_SUCCESS && is_reparse && (name_len || !open_reparse))
         {
             int reparse_fd;
 
-            memcpy( reparse_name, name, (end - name) * sizeof(WCHAR) );
-            reparse_name[end - name] = '?';
-
-            if (!name_len && open_reparse)
+            if ((reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
             {
-                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix );
+                status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
+                                                unix_len, pos, disposition, open_reparse, is_unix, reparse_count );
+                close( reparse_fd );
+                return status;
             }
-            else
-            {
-                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix )
-                    && (reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
-                {
-                    status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
-                                                    unix_len, pos, disposition, open_reparse, is_unix, reparse_count );
-                    close( reparse_fd );
-                    free( reparse_name );
-                    return status;
-                }
-            }
-            free( reparse_name );
+            unix_name[pos] = 0;
+            status = STATUS_OBJECT_NAME_NOT_FOUND;
         }
 
         /* if this is the last element, not finding it is not necessarily fatal */
@@ -5298,11 +5475,11 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
         {
             FILE_STANDARD_INFORMATION *info = ptr;
 
-            if (fd_get_file_info( handle, fd, options, &st, &attr, NULL ) == -1)
+            if (fstat( fd, &st ) == -1)
                 status = errno_to_status( errno );
             else
             {
-                fill_file_info( &st, attr, info, class );
+                fill_file_info( &st, 0, info, class );
                 info->DeletePending = FALSE; /* FIXME */
             }
         }
@@ -5316,10 +5493,10 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
         }
         break;
     case FileInternalInformation:
-        if (fd_get_file_info( handle, fd, options, &st, &attr, NULL ) == -1)
+        if (fstat( fd, &st ) == -1)
             status = errno_to_status( errno );
         else
-            fill_file_info( &st, attr, ptr, class );
+            fill_file_info( &st, 0, ptr, class );
         break;
     case FileEaInformation:
         {
@@ -5328,10 +5505,10 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
         }
         break;
     case FileEndOfFileInformation:
-        if (fd_get_file_info( handle, fd, options, &st, &attr, NULL ) == -1)
+        if (fstat( fd, &st ) == -1)
             status = errno_to_status( errno );
         else
-            fill_file_info( &st, attr, ptr, class );
+            fill_file_info( &st, 0, ptr, class );
         break;
     case FileAllInformation:
         {
@@ -5369,7 +5546,7 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
             fill_file_info( &st, attr, ptr, FileNetworkOpenInformation );
         break;
     case FileIdInformation:
-        if (fd_get_file_info( handle, fd, options, &st, &attr, NULL ) == -1)
+        if (fstat( fd, &st ) == -1)
             status = errno_to_status( errno );
         else
         {
@@ -6771,7 +6948,8 @@ NTSTATUS WINAPI NtReadFileScatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
                                    IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments,
                                    ULONG length, LARGE_INTEGER *offset, ULONG *key )
 {
-    int result, unix_handle, needs_close;
+    ssize_t result;
+    int unix_handle, needs_close;
     unsigned int options, status;
     UINT pos = 0, total = 0;
     client_ptr_t iosb_ptr = iosb_client_ptr(io);
@@ -6797,11 +6975,61 @@ NTSTATUS WINAPI NtReadFileScatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
 
     while (length)
     {
+#if defined(HAVE_SYS_UIO_H) && (defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
+        struct iovec iov[64];
+        unsigned int iovcnt = 0;
+        FILE_SEGMENT_ELEMENT *seg = segments;
+        UINT cur_pos = pos;
+        ULONG rem = length;
+        SIZE_T batch = 0, advance;
+
+        while (rem && batch < 0x40000000)
+        {
+            UINT chunk = min( rem, page_size - cur_pos );
+            char *buf = (char *)seg->Buffer + cur_pos;
+
+            if (iovcnt && (char *)iov[iovcnt - 1].iov_base + iov[iovcnt - 1].iov_len == buf)
+                iov[iovcnt - 1].iov_len += chunk;
+            else if (iovcnt < ARRAY_SIZE(iov))
+            {
+                iov[iovcnt].iov_base = buf;
+                iov[iovcnt].iov_len = chunk;
+                iovcnt++;
+            }
+            else break;
+
+            batch += chunk;
+            rem -= chunk;
+            if ((cur_pos += chunk) == page_size)
+            {
+                cur_pos = 0;
+                seg++;
+            }
+        }
+
+        if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
+            result = preadv( unix_handle, iov, iovcnt, offset->QuadPart + total );
+        else
+            result = readv( unix_handle, iov, iovcnt );
+
+        if (result == -1)
+        {
+            if (errno == EINTR) continue;
+            status = errno_to_status( errno );
+            break;
+        }
+        if (!result) break;
+        total += result;
+        length -= result;
+        advance = pos + (SIZE_T)result;
+        segments += advance / page_size;
+        pos = advance % page_size;
+#else
         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
             result = pread( unix_handle, (char *)segments->Buffer + pos,
-                            min( length - pos, page_size - pos ), offset->QuadPart + total );
+                            min( length, page_size - pos ), offset->QuadPart + total );
         else
-            result = read( unix_handle, (char *)segments->Buffer + pos, min( length - pos, page_size - pos ) );
+            result = read( unix_handle, (char *)segments->Buffer + pos, min( length, page_size - pos ) );
 
         if (result == -1)
         {
@@ -6817,6 +7045,7 @@ NTSTATUS WINAPI NtReadFileScatter( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
             pos = 0;
             segments++;
         }
+#endif
     }
 
     if (total == 0) status = STATUS_END_OF_FILE;
@@ -7073,7 +7302,8 @@ NTSTATUS WINAPI NtWriteFileGather( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
                                    IO_STATUS_BLOCK *io, FILE_SEGMENT_ELEMENT *segments,
                                    ULONG length, LARGE_INTEGER *offset, ULONG *key )
 {
-    int result, unix_handle, needs_close;
+    ssize_t result;
+    int unix_handle, needs_close;
     unsigned int options, status;
     UINT pos = 0, total = 0;
     enum server_fd_type type;
@@ -7097,6 +7327,65 @@ NTSTATUS WINAPI NtWriteFileGather( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
 
     while (length)
     {
+#if defined(HAVE_SYS_UIO_H) && (defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
+        struct iovec iov[64];
+        unsigned int iovcnt = 0;
+        FILE_SEGMENT_ELEMENT *seg = segments;
+        UINT cur_pos = pos;
+        ULONG rem = length;
+        SIZE_T batch = 0, advance;
+
+        while (rem && batch < 0x40000000)
+        {
+            UINT chunk = min( rem, page_size - cur_pos );
+            char *buf = (char *)seg->Buffer + cur_pos;
+
+            if (iovcnt && (char *)iov[iovcnt - 1].iov_base + iov[iovcnt - 1].iov_len == buf)
+                iov[iovcnt - 1].iov_len += chunk;
+            else if (iovcnt < ARRAY_SIZE(iov))
+            {
+                iov[iovcnt].iov_base = buf;
+                iov[iovcnt].iov_len = chunk;
+                iovcnt++;
+            }
+            else break;
+
+            batch += chunk;
+            rem -= chunk;
+            if ((cur_pos += chunk) == page_size)
+            {
+                cur_pos = 0;
+                seg++;
+            }
+        }
+
+        if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
+            result = pwritev( unix_handle, iov, iovcnt, offset->QuadPart + total );
+        else
+            result = writev( unix_handle, iov, iovcnt );
+
+        if (result == -1)
+        {
+            if (errno == EINTR) continue;
+            if (errno == EFAULT)
+            {
+                status = STATUS_INVALID_USER_BUFFER;
+                goto done;
+            }
+            status = errno_to_status( errno );
+            break;
+        }
+        if (!result)
+        {
+            status = STATUS_DISK_FULL;
+            break;
+        }
+        total += result;
+        length -= result;
+        advance = pos + (SIZE_T)result;
+        segments += advance / page_size;
+        pos = advance % page_size;
+#else
         if (offset && offset->QuadPart != FILE_USE_FILE_POINTER_POSITION)
             result = pwrite( unix_handle, (char *)segments->Buffer + pos,
                              page_size - pos, offset->QuadPart + total );
@@ -7126,6 +7415,7 @@ NTSTATUS WINAPI NtWriteFileGather( HANDLE file, HANDLE event, PIO_APC_ROUTINE ap
             pos = 0;
             segments++;
         }
+#endif
     }
 
  done:

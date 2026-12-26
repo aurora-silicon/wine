@@ -2473,6 +2473,189 @@ static void test_tp_wait_early_closure(void)
     CloseHandle(semaphore);
 }
 
+struct fanout_ctx
+{
+    HANDLE ready_event;
+    HANDLE release_event;
+    LONG active;
+    LONG max_active;
+    LONG target;
+    LONG completed;
+};
+
+static void CALLBACK fanout_work_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, TP_WORK *work)
+{
+    struct fanout_ctx *ctx = userdata;
+    LONG cur = InterlockedIncrement(&ctx->active);
+    LONG prev;
+
+    do
+    {
+        prev = ctx->max_active;
+        if (cur <= prev) break;
+    } while (InterlockedCompareExchange(&ctx->max_active, cur, prev) != prev);
+
+    if (cur >= ctx->target)
+        SetEvent(ctx->ready_event);
+
+    WaitForSingleObject(ctx->release_event, 2000);
+    InterlockedDecrement(&ctx->active);
+    InterlockedIncrement(&ctx->completed);
+}
+
+static void CALLBACK cancel_stress_work_cb(TP_CALLBACK_INSTANCE *instance, void *userdata, TP_WORK *work)
+{
+    InterlockedIncrement((LONG *)userdata);
+}
+
+static void test_tp_work_parallel_fanout(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    struct fanout_ctx ctx;
+    NTSTATUS status;
+    TP_POOL *pool;
+    TP_WORK *work;
+    DWORD result;
+    LONG count;
+    int i, j;
+
+    pool = NULL;
+    status = pTpAllocPool(&pool, NULL);
+    ok(!status, "TpAllocPool failed with status %lx\n", status);
+    ok(pool != NULL, "expected pool != NULL\n");
+    pTpSetPoolMaxThreads(pool, 8);
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ctx.release_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ctx.target = 4;
+    ok(ctx.ready_event != NULL && ctx.release_event != NULL, "CreateEventW failed\n");
+
+    memset(&environment, 0, sizeof(environment));
+    environment.Version = 1;
+    environment.Pool = pool;
+
+    work = NULL;
+    status = pTpAllocWork(&work, fanout_work_cb, &ctx, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    ok(work != NULL, "expected work != NULL\n");
+
+    /* Submitting N callbacks to one TP_WORK must scale beyond 2 worker threads. */
+    for (i = 0; i < 6; i++)
+        pTpPostWork(work);
+
+    result = WaitForSingleObject(ctx.ready_event, 2000);
+    ok(result == WAIT_OBJECT_0, "expected >= 4 parallel workers, max_active=%ld\n", ctx.max_active);
+    ok(ctx.max_active >= 4, "expected max_active >= 4, got %ld\n", ctx.max_active);
+
+    SetEvent(ctx.release_event);
+    pTpWaitForWork(work, FALSE);
+    ok(ctx.completed == 6, "expected 6 completed callbacks, got %ld\n", ctx.completed);
+
+    pTpReleaseWork(work);
+    CloseHandle(ctx.ready_event);
+    CloseHandle(ctx.release_event);
+
+    /* Verify repeated cancellation does not corrupt pending accounting. */
+    count = 0;
+    work = NULL;
+    status = pTpAllocWork(&work, cancel_stress_work_cb, &count, &environment);
+    ok(!status, "TpAllocWork failed with status %lx\n", status);
+    for (i = 0; i < 20; i++)
+    {
+        for (j = 0; j < 8; j++)
+            pTpPostWork(work);
+        pTpWaitForWork(work, TRUE);
+    }
+
+    count = 0;
+    for (i = 0; i < 8; i++)
+        pTpPostWork(work);
+    pTpWaitForWork(work, FALSE);
+    ok(count == 8, "expected 8 callbacks after cancel cycles, got %ld\n", count);
+
+    pTpReleaseWork(work);
+    pTpReleasePool(pool);
+}
+
+struct recycle_ctx
+{
+    HANDLE done_event;
+    LONG remaining;
+};
+
+static void CALLBACK recycle_simple_cb(TP_CALLBACK_INSTANCE *instance, void *userdata)
+{
+    struct recycle_ctx *ctx = userdata;
+    if (!InterlockedDecrement(&ctx->remaining))
+        SetEvent(ctx->done_event);
+}
+
+static DWORD WINAPI recycle_rtl_work_cb(void *userdata)
+{
+    struct recycle_ctx *ctx = userdata;
+    if (!InterlockedDecrement(&ctx->remaining))
+        SetEvent(ctx->done_event);
+    return 0;
+}
+
+static void test_tp_simple_recycle(void)
+{
+    TP_CALLBACK_ENVIRON environment;
+    struct recycle_ctx ctx;
+    NTSTATUS status;
+    TP_POOL *pool;
+    DWORD result;
+    int i;
+
+    pool = NULL;
+    status = pTpAllocPool(&pool, NULL);
+    ok(!status, "TpAllocPool failed with status %lx\n", status);
+    pTpSetPoolMaxThreads(pool, 4);
+
+    ctx.done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ok(ctx.done_event != NULL, "CreateEventW failed\n");
+
+    memset(&environment, 0, sizeof(environment));
+    environment.Version = 1;
+    environment.Pool = pool;
+
+    /* Exceed the 128-entry simple object freelist cap and verify full completion. */
+    ctx.remaining = 256;
+    for (i = 0; i < 256; i++)
+    {
+        status = pTpSimpleTryPost(recycle_simple_cb, &ctx, &environment);
+        ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+    }
+    result = WaitForSingleObject(ctx.done_event, 5000);
+    ok(result == WAIT_OBJECT_0, "timed out waiting for recycled simple callbacks, remaining=%ld\n", ctx.remaining);
+
+    /* Release the custom pool immediately after posting simple callbacks. */
+    ResetEvent(ctx.done_event);
+    ctx.remaining = 32;
+    for (i = 0; i < 32; i++)
+    {
+        status = pTpSimpleTryPost(recycle_simple_cb, &ctx, &environment);
+        ok(!status, "TpSimpleTryPost failed with status %lx\n", status);
+    }
+    pTpReleasePool(pool);
+    result = WaitForSingleObject(ctx.done_event, 5000);
+    ok(result == WAIT_OBJECT_0, "timed out waiting for callbacks after TpReleasePool, remaining=%ld\n", ctx.remaining);
+
+    /* Exercise RtlQueueWorkItem fast path on the default pool. */
+    ResetEvent(ctx.done_event);
+    ctx.remaining = 128;
+    for (i = 0; i < 128; i++)
+    {
+        status = RtlQueueWorkItem(recycle_rtl_work_cb, &ctx, WT_EXECUTEDEFAULT);
+        ok(!status, "RtlQueueWorkItem failed with status %lx\n", status);
+    }
+    result = WaitForSingleObject(ctx.done_event, 5000);
+    ok(result == WAIT_OBJECT_0, "timed out waiting for RtlQueueWorkItem burst, remaining=%ld\n", ctx.remaining);
+
+    CloseHandle(ctx.done_event);
+}
+
 START_TEST(threadpool)
 {
     test_RtlQueueWorkItem();
@@ -2482,7 +2665,9 @@ START_TEST(threadpool)
         return;
 
     test_tp_simple();
+    test_tp_simple_recycle();
     test_tp_work();
+    test_tp_work_parallel_fanout();
     test_tp_work_scheduler();
     test_tp_group_wait();
     test_tp_group_cancel();

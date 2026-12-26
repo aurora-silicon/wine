@@ -21,6 +21,7 @@
 
 #include <assert.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <limits.h>
 
 #include "ntstatus.h"
@@ -34,15 +35,28 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(threadpool);
 
+#if defined(__aarch64__) || defined(__arm64ec__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+#define THREADPOOL_CACHE_LINE 128
+#else
+#define THREADPOOL_CACHE_LINE 64
+#endif
+
+#define THREADPOOL_CS_SPIN_COUNT       256
+#define THREADPOOL_SIMPLE_FREELIST_MAX 128
+#define THREADPOOL_IOQUEUE_BATCH_SIZE  64
+#define THREADPOOL_OVERSUB_SPAWN_MS    20
+
+#if defined(__GNUC__) || defined(__clang__)
+#define tp_read_ptr_acquire(ptr)       __atomic_load_n( (ptr), __ATOMIC_ACQUIRE )
+#define tp_write_ptr_release(ptr, val) __atomic_store_n( (ptr), (val), __ATOMIC_RELEASE )
+#else
+#define tp_read_ptr_acquire(ptr)       ((void *)ReadLongPtrAcquire( (LONG_PTR volatile *)(ptr) ))
+#define tp_write_ptr_release(ptr, val) InterlockedExchangePointer( (void **)(ptr), (val) )
+#endif
+
 /*
  * Old thread pooling API
  */
-
-struct rtl_work_item
-{
-    PRTL_WORK_ITEM_ROUTINE function;
-    PVOID context;
-};
 
 #define EXPIRE_NEVER       (~(ULONGLONG)0)
 #define TIMER_QUEUE_MAGIC  0x516d6954   /* TimQ */
@@ -56,8 +70,8 @@ static struct
 }
 old_threadpool =
 {
-    NULL,                                       /* compl_port */
-    { &critsect_compl_debug, -1, 0, 0, 0, 0 },  /* threadpool_compl_cs */
+    NULL,                                                             /* compl_port */
+    { &critsect_compl_debug, -1, 0, 0, 0, THREADPOOL_CS_SPIN_COUNT }, /* threadpool_compl_cs */
 };
 
 static RTL_CRITICAL_SECTION_DEBUG critsect_compl_debug =
@@ -103,25 +117,45 @@ struct timer_queue
 struct threadpool
 {
     LONG                    refcount;
-    LONG                    objcount;
-    BOOL                    shutdown;
+    char                    pad_refcount[THREADPOOL_CACHE_LINE - sizeof(LONG)];
     CRITICAL_SECTION        cs;
     /* Pools of work items, locked via .cs, order matches TP_CALLBACK_PRIORITY - high, normal, low. */
     struct list             pools[3];
     RTL_CONDITION_VARIABLE  update_event;
-    /* information about worker threads, locked via .cs */
+    /* information about worker threads and object cache, locked via .cs */
+    LONG                    objcount;
+    BOOL                    shutdown;
     int                     max_workers;
     int                     min_workers;
+    int                     fast_max_workers;
     int                     num_workers;
-    int                     num_busy_workers;
-    HANDLE                  compl_port;
+    int                     num_pending_items;
+    int                     num_running_workers;
+    int                     num_sleepers;
+    int                     num_pending_wakes;
+    ULONG                   completed_callbacks;
+    ULONG                   last_oversub_completed;
+    ULONGLONG               last_oversub_time_ms;
+    struct list             simple_freelist;
+    unsigned int            simple_freelist_count;
     TP_POOL_STACK_INFORMATION stack_info;
-    ULONGLONG timeout;
+    ULONGLONG               timeout;
+};
+C_ASSERT( offsetof(struct threadpool, cs) >= THREADPOOL_CACHE_LINE );
+
+struct tp_pool_action
+{
+    struct threadpool          *pool;
+    BOOL                        wake_worker;
+    BOOL                        pin_pool_for_wake;
+    BOOL                        spawn_worker;
+    TP_POOL_STACK_INFORMATION   stack_info;
 };
 
 enum threadpool_objtype
 {
     TP_OBJECT_TYPE_SIMPLE,
+    TP_OBJECT_TYPE_RTL_WORK,
     TP_OBJECT_TYPE_WORK,
     TP_OBJECT_TYPE_TIMER,
     TP_OBJECT_TYPE_WAIT,
@@ -140,6 +174,7 @@ struct threadpool_object
     void                   *win32_callback; /* leave space for kernelbase to store win32 callback */
     LONG                    refcount;
     BOOL                    shutdown;
+    BOOL                    holds_pool_ref;
     /* read-only information */
     enum threadpool_objtype type;
     struct threadpool       *pool;
@@ -161,6 +196,8 @@ struct threadpool_object
     LONG                    num_pending_callbacks;
     LONG                    num_running_callbacks;
     LONG                    num_associated_callbacks;
+    LONG                    num_finished_waiters;
+    LONG                    num_group_finished_waiters;
     LONG                    update_serial;
     /* arguments for callback */
     union
@@ -169,6 +206,10 @@ struct threadpool_object
         {
             PTP_SIMPLE_CALLBACK callback;
         } simple;
+        struct
+        {
+            PRTL_WORK_ITEM_ROUTINE callback;
+        } rtl_work;
         struct
         {
             PTP_WORK_CALLBACK callback;
@@ -209,6 +250,7 @@ struct threadpool_object
         } io;
     } u;
 };
+C_ASSERT( offsetof(struct threadpool_object, win32_callback) == 0 );
 
 /* internal threadpool instance representation */
 struct threadpool_instance
@@ -251,11 +293,11 @@ static struct
 }
 timerqueue =
 {
-    { &timerqueue_debug, -1, 0, 0, 0, 0 },      /* cs */
-    0,                                          /* objcount */
-    FALSE,                                      /* thread_running */
-    LIST_INIT( timerqueue.pending_timers ),     /* pending_timers */
-    RTL_CONDITION_VARIABLE_INIT                 /* update_event */
+    { &timerqueue_debug, -1, 0, 0, 0, THREADPOOL_CS_SPIN_COUNT }, /* cs */
+    0,                                                            /* objcount */
+    FALSE,                                                        /* thread_running */
+    LIST_INIT( timerqueue.pending_timers ),                       /* pending_timers */
+    RTL_CONDITION_VARIABLE_INIT                                   /* update_event */
 };
 
 static RTL_CRITICAL_SECTION_DEBUG timerqueue_debug =
@@ -276,9 +318,9 @@ static struct
 }
 waitqueue =
 {
-    { &waitqueue_debug, -1, 0, 0, 0, 0 },       /* cs */
-    0,                                          /* num_buckets */
-    LIST_INIT( waitqueue.buckets )              /* buckets */
+    { &waitqueue_debug, -1, 0, 0, 0, THREADPOOL_CS_SPIN_COUNT }, /* cs */
+    0,                                                           /* num_buckets */
+    LIST_INIT( waitqueue.buckets )                               /* buckets */
 };
 
 static RTL_CRITICAL_SECTION_DEBUG waitqueue_debug =
@@ -311,7 +353,7 @@ static struct
 }
 ioqueue =
 {
-    .cs = { &ioqueue_debug, -1, 0, 0, 0, 0 },
+    .cs = { &ioqueue_debug, -1, 0, 0, 0, THREADPOOL_CS_SPIN_COUNT },
 };
 
 static RTL_CRITICAL_SECTION_DEBUG ioqueue_debug =
@@ -365,10 +407,19 @@ static inline struct threadpool_instance *impl_from_TP_CALLBACK_INSTANCE( TP_CAL
 }
 
 static void CALLBACK threadpool_worker_proc( void *param );
+static void tp_object_submit_locked( struct threadpool_object *object, BOOL signaled,
+                                     struct tp_pool_action *action );
 static void tp_object_submit( struct threadpool_object *object, BOOL signaled );
-static void tp_object_execute( struct threadpool_object *object, BOOL wait_thread );
+static void tp_object_execute( struct threadpool_object *object, BOOL wait_thread,
+                               BOOL *wake_group_out, BOOL *wake_finished_out );
 static void tp_object_prepare_shutdown( struct threadpool_object *object );
+static void tp_object_destroy( struct threadpool_object *object );
 static BOOL tp_object_release( struct threadpool_object *object );
+static NTSTATUS tp_simple_try_post_fast( enum threadpool_objtype type,
+                                         PTP_SIMPLE_CALLBACK simple_cb,
+                                         PRTL_WORK_ITEM_ROUTINE rtl_cb,
+                                         PVOID userdata, TP_CALLBACK_ENVIRON *environment );
+static BOOL tp_threadpool_release( struct threadpool *pool );
 static struct threadpool *default_threadpool = NULL;
 
 static BOOL array_reserve(void **elements, unsigned int *capacity, unsigned int count, unsigned int size)
@@ -406,16 +457,6 @@ static void set_thread_name(const WCHAR *name)
     NtSetInformationThread(GetCurrentThread(), ThreadNameInformation, &info, sizeof(info));
 }
 
-static void CALLBACK process_rtl_work_item( TP_CALLBACK_INSTANCE *instance, void *userdata )
-{
-    struct rtl_work_item *item = userdata;
-
-    TRACE("executing %p(%p)\n", item->function, item->context);
-    item->function( item->context );
-
-    RtlFreeHeap( GetProcessHeap(), 0, item );
-}
-
 /***********************************************************************
  *              RtlQueueWorkItem   (NTDLL.@)
  *
@@ -441,26 +482,15 @@ static void CALLBACK process_rtl_work_item( TP_CALLBACK_INSTANCE *instance, void
 NTSTATUS WINAPI RtlQueueWorkItem( PRTL_WORK_ITEM_ROUTINE function, PVOID context, ULONG flags )
 {
     TP_CALLBACK_ENVIRON environment;
-    struct rtl_work_item *item;
-    NTSTATUS status;
 
     TRACE( "%p %p %lu\n", function, context, flags );
-
-    item = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*item) );
-    if (!item)
-        return STATUS_NO_MEMORY;
 
     memset( &environment, 0, sizeof(environment) );
     environment.Version = 1;
     environment.u.s.LongFunction = (flags & WT_EXECUTELONGFUNCTION) != 0;
     environment.u.s.Persistent   = (flags & WT_EXECUTEINPERSISTENTTHREAD) != 0;
 
-    item->function = function;
-    item->context  = context;
-
-    status = TpSimpleTryPost( process_rtl_work_item, item, &environment );
-    if (status) RtlFreeHeap( GetProcessHeap(), 0, item );
-    return status;
+    return tp_simple_try_post_fast( TP_OBJECT_TYPE_RTL_WORK, NULL, function, context, &environment );
 }
 
 /***********************************************************************
@@ -516,34 +546,38 @@ NTSTATUS WINAPI RtlSetIoCompletionCallback(HANDLE FileHandle, PRTL_OVERLAPPED_CO
 {
     IO_STATUS_BLOCK iosb;
     FILE_COMPLETION_INFORMATION info;
+    HANDLE cport;
 
     if (Flags) FIXME("Unknown value Flags=0x%lx\n", Flags);
 
-    if (!old_threadpool.compl_port)
+    cport = tp_read_ptr_acquire( &old_threadpool.compl_port );
+    if (!cport)
     {
         NTSTATUS res = STATUS_SUCCESS;
 
         RtlEnterCriticalSection(&old_threadpool.threadpool_compl_cs);
-        if (!old_threadpool.compl_port)
+        cport = old_threadpool.compl_port;
+        if (!cport)
         {
-            HANDLE cport;
-
             res = NtCreateIoCompletion( &cport, IO_COMPLETION_ALL_ACCESS, NULL, 0 );
             if (!res)
             {
                 /* FIXME native can start additional threads in case of e.g. hung callback function. */
                 res = RtlQueueWorkItem( iocp_poller, cport, WT_EXECUTEDEFAULT );
                 if (!res)
-                    old_threadpool.compl_port = cport;
+                    tp_write_ptr_release( &old_threadpool.compl_port, cport );
                 else
+                {
                     NtClose( cport );
+                    cport = NULL;
+                }
             }
         }
         RtlLeaveCriticalSection(&old_threadpool.threadpool_compl_cs);
         if (res) return res;
     }
 
-    info.CompletionPort = old_threadpool.compl_port;
+    info.CompletionPort = cport;
     info.CompletionKey = (ULONG_PTR)Function;
 
     return NtSetInformationFile( FileHandle, &iosb, &info, sizeof(info), FileCompletionInformation );
@@ -785,7 +819,7 @@ NTSTATUS WINAPI RtlCreateTimerQueue(PHANDLE NewTimerQueue)
     if (!q)
         return STATUS_NO_MEMORY;
 
-    RtlInitializeCriticalSection(&q->cs);
+    RtlInitializeCriticalSectionEx(&q->cs, THREADPOOL_CS_SPIN_COUNT, 0);
     list_init(&q->timers);
     q->quit = FALSE;
     q->magic = TIMER_QUEUE_MAGIC;
@@ -871,25 +905,29 @@ NTSTATUS WINAPI RtlDeleteTimerQueueEx(HANDLE TimerQueue, HANDLE CompletionEvent)
 static struct timer_queue *get_timer_queue(HANDLE TimerQueue)
 {
     static struct timer_queue *default_timer_queue;
+    struct timer_queue *ret;
 
     if (TimerQueue)
         return TimerQueue;
-    else
+
+    ret = tp_read_ptr_acquire( &default_timer_queue );
+    if (!ret)
     {
-        if (!default_timer_queue)
+        HANDLE q;
+        NTSTATUS status = RtlCreateTimerQueue(&q);
+        if (status == STATUS_SUCCESS)
         {
-            HANDLE q;
-            NTSTATUS status = RtlCreateTimerQueue(&q);
-            if (status == STATUS_SUCCESS)
+            PVOID p = InterlockedCompareExchangePointer( (void **)&default_timer_queue, q, NULL );
+            if (p)
             {
-                PVOID p = InterlockedCompareExchangePointer( (void **) &default_timer_queue, q, NULL );
-                if (p)
-                    /* Got beat to the punch.  */
-                    RtlDeleteTimerQueueEx(q, NULL);
+                /* Got beat to the punch.  */
+                RtlDeleteTimerQueueEx(q, NULL);
+                ret = p;
             }
+            else ret = q;
         }
-        return default_timer_queue;
     }
+    return ret;
 }
 
 /***********************************************************************
@@ -1145,25 +1183,145 @@ static void CALLBACK timerqueue_thread_proc( void *param )
 }
 
 /***********************************************************************
- *           tp_new_worker_thread    (internal)
+ *           tp_spawn_worker_thread_unlocked    (internal)
  *
- * Create and account a new worker thread for the desired pool.
+ * Spawn a new worker thread for a pre-reserved slot (caller already
+ * incremented pool->num_workers and pool->refcount under pool->cs).
  */
-static NTSTATUS tp_new_worker_thread( struct threadpool *pool )
+static NTSTATUS tp_spawn_worker_thread_unlocked( struct threadpool *pool,
+                                                 const TP_POOL_STACK_INFORMATION *stack_info )
 {
     HANDLE thread;
     NTSTATUS status;
 
     status = RtlCreateUserThread( GetCurrentProcess(), NULL, FALSE, 0,
-                                  pool->stack_info.StackReserve, pool->stack_info.StackCommit,
+                                  stack_info->StackReserve, stack_info->StackCommit,
                                   threadpool_worker_proc, pool, &thread, NULL );
     if (status == STATUS_SUCCESS)
+        NtClose( thread );
+    return status;
+}
+
+static void tp_rollback_worker_spawn( struct threadpool *pool )
+{
+    BOOL wake = FALSE;
+
+    RtlEnterCriticalSection( &pool->cs );
+    assert( pool->num_workers > 0 );
+    pool->num_workers--;
+    if (!pool->shutdown && pool->num_pending_wakes < pool->num_pending_items &&
+        pool->num_sleepers > pool->num_pending_wakes)
+    {
+        pool->num_pending_wakes++;
+        wake = TRUE;
+    }
+    RtlLeaveCriticalSection( &pool->cs );
+
+    /* Caller still owns the reserved worker refcount until tp_threadpool_release(). */
+    if (wake)
+        RtlWakeConditionVariable( &pool->update_event );
+
+    tp_threadpool_release( pool );
+}
+
+static ULONGLONG tp_monotonic_ms( void )
+{
+    LARGE_INTEGER now, freq;
+
+    NtQueryPerformanceCounter( &now, &freq );
+    if (freq.QuadPart >= 1000)
+        return (ULONGLONG)now.QuadPart / (ULONGLONG)(freq.QuadPart / 1000);
+    if (freq.QuadPart > 0)
+        return (ULONGLONG)now.QuadPart * 1000 / (ULONGLONG)freq.QuadPart;
+    return 0;
+}
+
+static int tp_default_fast_max_workers( int max_workers )
+{
+    int cpus = (int)NtCurrentTeb()->Peb->NumberOfProcessors;
+
+    if (cpus < 8)
+        cpus = 8;
+    return min( max_workers, cpus );
+}
+
+static void tp_pool_plan_wakeup_locked( struct threadpool *pool, BOOL may_run_long,
+                                        struct tp_pool_action *action )
+{
+    action->pool = pool;
+    action->wake_worker = FALSE;
+    action->pin_pool_for_wake = FALSE;
+    action->spawn_worker = FALSE;
+
+    if (pool->shutdown)
+        return;
+
+    if (pool->num_pending_wakes < pool->num_pending_items &&
+        pool->num_sleepers > pool->num_pending_wakes)
+    {
+        pool->num_pending_wakes++;
+        action->wake_worker = TRUE;
+    }
+
+    if (pool->num_running_workers + pool->num_pending_items > pool->num_workers &&
+        pool->num_workers < pool->max_workers)
+    {
+        BOOL allow_spawn = (pool->num_workers < pool->fast_max_workers || may_run_long);
+
+        if (!allow_spawn && pool->num_running_workers >= pool->num_workers)
+        {
+            ULONGLONG now_ms = tp_monotonic_ms();
+
+            if (pool->completed_callbacks != pool->last_oversub_completed)
+            {
+                pool->last_oversub_completed = pool->completed_callbacks;
+                pool->last_oversub_time_ms = now_ms;
+            }
+            else if (now_ms - pool->last_oversub_time_ms >= THREADPOOL_OVERSUB_SPAWN_MS)
+            {
+                pool->last_oversub_time_ms = now_ms;
+                allow_spawn = TRUE;
+            }
+        }
+
+        if (allow_spawn)
+        {
+            pool->num_workers++;
+            if (pool->num_workers == pool->fast_max_workers)
+            {
+                pool->last_oversub_completed = pool->completed_callbacks;
+                pool->last_oversub_time_ms = tp_monotonic_ms();
+            }
+            InterlockedIncrement( &pool->refcount );
+            action->stack_info = pool->stack_info;
+            action->spawn_worker = TRUE;
+        }
+    }
+
+    /* Keep a custom pool alive across an unlocked CV wake when no worker spawn ref is held. */
+    if (action->wake_worker && !action->spawn_worker &&
+        pool != tp_read_ptr_acquire( &default_threadpool ))
     {
         InterlockedIncrement( &pool->refcount );
-        pool->num_workers++;
-        NtClose( thread );
+        action->pin_pool_for_wake = TRUE;
     }
-    return status;
+}
+
+static void tp_pool_execute_action_unlocked( const struct tp_pool_action *action )
+{
+    if (action->wake_worker)
+    {
+        RtlWakeConditionVariable( &action->pool->update_event );
+        if (action->pin_pool_for_wake)
+            tp_threadpool_release( action->pool );
+    }
+
+    if (action->spawn_worker)
+    {
+        NTSTATUS status = tp_spawn_worker_thread_unlocked( action->pool, &action->stack_info );
+        if (status != STATUS_SUCCESS)
+            tp_rollback_worker_spawn( action->pool );
+    }
 }
 
 /***********************************************************************
@@ -1216,6 +1374,8 @@ static NTSTATUS tp_timerqueue_lock( struct threadpool_object *timer )
  */
 static void tp_timerqueue_unlock( struct threadpool_object *timer )
 {
+    BOOL wake = FALSE;
+
     assert( timer->type == TP_OBJECT_TYPE_TIMER );
 
     RtlEnterCriticalSection( &timerqueue.cs );
@@ -1232,12 +1392,15 @@ static void tp_timerqueue_unlock( struct threadpool_object *timer )
         if (!--timerqueue.objcount)
         {
             assert( list_empty( &timerqueue.pending_timers ) );
-            RtlWakeAllConditionVariable( &timerqueue.update_event );
+            wake = TRUE;
         }
 
         timer->u.timer.timer_initialized = FALSE;
     }
     RtlLeaveCriticalSection( &timerqueue.cs );
+
+    if (wake)
+        RtlWakeAllConditionVariable( &timerqueue.update_event );
 }
 
 /***********************************************************************
@@ -1282,9 +1445,9 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                 if ((wait->u.wait.flags & (WT_EXECUTEINWAITTHREAD | WT_EXECUTEINIOTHREAD)))
                 {
                     InterlockedIncrement( &wait->refcount );
-                    wait->num_pending_callbacks++;
                     RtlEnterCriticalSection( &wait->pool->cs );
-                    tp_object_execute( wait, TRUE );
+                    wait->num_pending_callbacks++;
+                    tp_object_execute( wait, TRUE, NULL, NULL );
                     RtlLeaveCriticalSection( &wait->pool->cs );
                     tp_object_release( wait );
                 }
@@ -1343,10 +1506,10 @@ static void CALLBACK waitqueue_thread_proc( void *param )
                     }
                     if ((wait->u.wait.flags & (WT_EXECUTEINWAITTHREAD | WT_EXECUTEINIOTHREAD)))
                     {
+                        RtlEnterCriticalSection( &wait->pool->cs );
                         wait->u.wait.signaled++;
                         wait->num_pending_callbacks++;
-                        RtlEnterCriticalSection( &wait->pool->cs );
-                        tp_object_execute( wait, TRUE );
+                        tp_object_execute( wait, TRUE, NULL, NULL );
                         RtlLeaveCriticalSection( &wait->pool->cs );
                     }
                     else tp_object_submit( wait, TRUE );
@@ -1529,92 +1692,151 @@ static void tp_waitqueue_unlock( struct threadpool_object *wait )
 
 static void CALLBACK ioqueue_thread_proc( void *param )
 {
-    struct io_completion *completion;
-    struct threadpool_object *io;
-    IO_STATUS_BLOCK iosb;
-    ULONG_PTR key, value;
-    BOOL destroy, skip;
+    FILE_IO_COMPLETION_INFORMATION entries[THREADPOOL_IOQUEUE_BATCH_SIZE];
+    struct tp_pool_action actions[THREADPOOL_IOQUEUE_BATCH_SIZE];
+    struct threadpool_object *to_release[THREADPOOL_IOQUEUE_BATCH_SIZE];
     NTSTATUS status;
+    ULONG count, i;
 
     TRACE( "starting I/O completion thread\n" );
     set_thread_name(L"wine_threadpool_ioqueue");
 
-    RtlEnterCriticalSection( &ioqueue.cs );
-
     for (;;)
     {
-        RtlLeaveCriticalSection( &ioqueue.cs );
-        if ((status = NtRemoveIoCompletion( ioqueue.port, &key, &value, &iosb, NULL )))
-            ERR("NtRemoveIoCompletion failed, status %#lx.\n", status);
+        struct threadpool *locked_pool = NULL;
+        unsigned int num_actions = 0, num_releases = 0;
+        BOOL check_idle = FALSE;
+
+        status = NtRemoveIoCompletionEx( ioqueue.port, entries, ARRAY_SIZE(entries),
+                                         &count, NULL, FALSE );
+        if (status != STATUS_SUCCESS)
+        {
+            ERR( "NtRemoveIoCompletionEx failed, status %#lx.\n", status );
+            count = 0;
+        }
+
         RtlEnterCriticalSection( &ioqueue.cs );
 
-        destroy = skip = FALSE;
-        io = (struct threadpool_object *)key;
-
-        TRACE( "io %p, iosb.Status %#lx.\n", io, iosb.Status );
-
-        if (io && (io->shutdown || io->u.io.shutting_down))
+        for (i = 0; i < count; ++i)
         {
-            RtlEnterCriticalSection( &io->pool->cs );
-            if (!io->u.io.pending_count)
-            {
-                if (io->u.io.skipped_count)
-                    --io->u.io.skipped_count;
+            struct threadpool_object *io = (struct threadpool_object *)entries[i].CompletionKey;
+            BOOL destroy = FALSE, skip = FALSE;
 
-                if (io->u.io.skipped_count)
-                    skip = TRUE;
-                else
-                    destroy = TRUE;
+            TRACE( "io %p, iosb.Status %#lx.\n", io, entries[i].IoStatusBlock.Status );
+
+            if (!io)
+                continue;
+
+            if (io->pool != locked_pool)
+            {
+                if (locked_pool)
+                    RtlLeaveCriticalSection( &locked_pool->cs );
+                locked_pool = io->pool;
+                RtlEnterCriticalSection( &locked_pool->cs );
             }
-            RtlLeaveCriticalSection( &io->pool->cs );
-            if (skip) continue;
-        }
 
-        if (destroy)
-        {
-            --ioqueue.objcount;
-            TRACE( "Releasing io %p.\n", io );
-            io->shutdown = TRUE;
-            tp_object_release( io );
-        }
-        else if (io)
-        {
-            RtlEnterCriticalSection( &io->pool->cs );
+            if (io->shutdown)
+                continue;
 
-            TRACE( "pending_count %u.\n", io->u.io.pending_count );
-
-            if (io->u.io.pending_count)
+            if (io->u.io.shutting_down)
             {
-                --io->u.io.pending_count;
-                if (!array_reserve((void **)&io->u.io.completions, &io->u.io.completion_max,
-                        io->u.io.completion_count + 1, sizeof(*io->u.io.completions)))
+                if (!io->u.io.pending_count)
                 {
-                    ERR( "Failed to allocate memory.\n" );
-                    RtlLeaveCriticalSection( &io->pool->cs );
-                    continue;
+                    if (io->u.io.skipped_count)
+                        --io->u.io.skipped_count;
+
+                    if (io->u.io.skipped_count)
+                        skip = TRUE;
+                    else
+                        destroy = TRUE;
                 }
-
-                completion = &io->u.io.completions[io->u.io.completion_count++];
-                completion->iosb = iosb;
-                completion->cvalue = value;
-
-                tp_object_submit( io, FALSE );
             }
-            RtlLeaveCriticalSection( &io->pool->cs );
+
+            if (skip)
+                continue;
+
+            if (destroy)
+            {
+                --ioqueue.objcount;
+                TRACE( "Releasing io %p.\n", io );
+                io->shutdown = TRUE;
+                to_release[num_releases++] = io;
+            }
+            else
+            {
+                TRACE( "pending_count %u.\n", io->u.io.pending_count );
+
+                if (io->u.io.pending_count)
+                {
+                    struct io_completion *completion;
+                    struct tp_pool_action action;
+
+                    --io->u.io.pending_count;
+                    if (!array_reserve( (void **)&io->u.io.completions, &io->u.io.completion_max,
+                            io->u.io.completion_count + 1, sizeof(*io->u.io.completions) ))
+                    {
+                        ERR( "Failed to allocate memory.\n" );
+                        continue;
+                    }
+
+                    completion = &io->u.io.completions[io->u.io.completion_count++];
+                    completion->iosb = entries[i].IoStatusBlock;
+                    completion->cvalue = entries[i].CompletionValue;
+
+                    tp_object_submit_locked( io, FALSE, &action );
+                    if (action.wake_worker || action.spawn_worker)
+                        actions[num_actions++] = action;
+                }
+            }
         }
+
+        if (locked_pool)
+            RtlLeaveCriticalSection( &locked_pool->cs );
 
         if (!ioqueue.objcount)
         {
-            LARGE_INTEGER timeout;
-            /* All I/O objects have been destroyed; if no new objects are
-             * created within some amount of time, then we can shutdown this
-             * thread. */
-            RtlEnterCriticalSection( &io->pool->cs );
-            timeout.QuadPart = io->pool->timeout;
-            RtlLeaveCriticalSection( &io->pool->cs );
-            if (RtlSleepConditionVariableCS( &ioqueue.update_event, &ioqueue.cs,
-                    &timeout) == STATUS_TIMEOUT && !ioqueue.objcount)
-                break;
+            if (num_actions || num_releases)
+            {
+                check_idle = TRUE;
+                RtlLeaveCriticalSection( &ioqueue.cs );
+            }
+            else
+            {
+                LARGE_INTEGER timeout;
+                /* All I/O objects have been destroyed; if no new objects are
+                 * created within some amount of time, then we can shutdown this
+                 * thread. */
+                timeout.QuadPart = (ULONGLONG)THREADPOOL_WORKER_TIMEOUT * -10000;
+                if (RtlSleepConditionVariableCS( &ioqueue.update_event, &ioqueue.cs,
+                        &timeout ) == STATUS_TIMEOUT && !ioqueue.objcount)
+                    break;
+                RtlLeaveCriticalSection( &ioqueue.cs );
+                continue;
+            }
+        }
+        else
+        {
+            RtlLeaveCriticalSection( &ioqueue.cs );
+        }
+
+        for (i = 0; i < num_actions; ++i)
+            tp_pool_execute_action_unlocked( &actions[i] );
+
+        for (i = 0; i < num_releases; ++i)
+            tp_object_release( to_release[i] );
+
+        if (check_idle)
+        {
+            RtlEnterCriticalSection( &ioqueue.cs );
+            if (!ioqueue.objcount)
+            {
+                LARGE_INTEGER timeout;
+                timeout.QuadPart = (ULONGLONG)THREADPOOL_WORKER_TIMEOUT * -10000;
+                if (RtlSleepConditionVariableCS( &ioqueue.update_event, &ioqueue.cs,
+                        &timeout ) == STATUS_TIMEOUT && !ioqueue.objcount)
+                    break;
+            }
+            RtlLeaveCriticalSection( &ioqueue.cs );
         }
     }
 
@@ -1629,6 +1851,7 @@ static void CALLBACK ioqueue_thread_proc( void *param )
 static NTSTATUS tp_ioqueue_lock( struct threadpool_object *io, HANDLE file )
 {
     NTSTATUS status = STATUS_SUCCESS;
+    BOOL wake = FALSE;
 
     assert( io->type == TP_OBJECT_TYPE_IO );
 
@@ -1667,10 +1890,14 @@ static NTSTATUS tp_ioqueue_lock( struct threadpool_object *io, HANDLE file )
     if (status == STATUS_SUCCESS)
     {
         if (!ioqueue.objcount++)
-            RtlWakeConditionVariable( &ioqueue.update_event );
+            wake = TRUE;
     }
 
     RtlLeaveCriticalSection( &ioqueue.cs );
+
+    if (wake)
+        RtlWakeConditionVariable( &ioqueue.update_event );
+
     return status;
 }
 
@@ -1690,20 +1917,30 @@ static NTSTATUS tp_threadpool_alloc( struct threadpool **out )
         return STATUS_NO_MEMORY;
 
     pool->refcount              = 1;
-    pool->objcount              = 0;
-    pool->shutdown              = FALSE;
 
-    RtlInitializeCriticalSectionEx( &pool->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    RtlInitializeCriticalSectionEx( &pool->cs, THREADPOOL_CS_SPIN_COUNT,
+                                    RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     pool->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": threadpool.cs");
 
     for (i = 0; i < ARRAY_SIZE(pool->pools); ++i)
         list_init( &pool->pools[i] );
     RtlInitializeConditionVariable( &pool->update_event );
 
+    pool->objcount                = 0;
+    pool->shutdown                = FALSE;
     pool->max_workers             = 500;
     pool->min_workers             = 0;
+    pool->fast_max_workers        = tp_default_fast_max_workers( pool->max_workers );
     pool->num_workers             = 0;
-    pool->num_busy_workers        = 0;
+    pool->num_pending_items       = 0;
+    pool->num_running_workers     = 0;
+    pool->num_sleepers            = 0;
+    pool->num_pending_wakes       = 0;
+    pool->completed_callbacks     = 0;
+    pool->last_oversub_completed  = 0;
+    pool->last_oversub_time_ms    = 0;
+    list_init( &pool->simple_freelist );
+    pool->simple_freelist_count   = 0;
     pool->stack_info.StackReserve = nt->OptionalHeader.SizeOfStackReserve;
     pool->stack_info.StackCommit  = nt->OptionalHeader.SizeOfStackCommit;
     pool->timeout = (ULONGLONG)THREADPOOL_WORKER_TIMEOUT * -10000;
@@ -1723,10 +1960,18 @@ static NTSTATUS tp_threadpool_alloc( struct threadpool **out )
  */
 static void tp_threadpool_shutdown( struct threadpool *pool )
 {
-    assert( pool != default_threadpool );
+    BOOL wake;
 
+    assert( pool != tp_read_ptr_acquire( &default_threadpool ) );
+
+    RtlEnterCriticalSection( &pool->cs );
     pool->shutdown = TRUE;
-    RtlWakeAllConditionVariable( &pool->update_event );
+    wake = (pool->num_sleepers > 0);
+    pool->num_pending_wakes = pool->num_sleepers;
+    RtlLeaveCriticalSection( &pool->cs );
+
+    if (wake)
+        RtlWakeAllConditionVariable( &pool->update_event );
 }
 
 /***********************************************************************
@@ -1736,6 +1981,7 @@ static void tp_threadpool_shutdown( struct threadpool *pool )
  */
 static BOOL tp_threadpool_release( struct threadpool *pool )
 {
+    struct list *ptr;
     unsigned int i;
 
     if (InterlockedDecrement( &pool->refcount ))
@@ -1745,14 +1991,47 @@ static BOOL tp_threadpool_release( struct threadpool *pool )
 
     assert( pool->shutdown );
     assert( !pool->objcount );
+    assert( !pool->num_pending_items );
+    assert( !pool->num_running_workers );
     for (i = 0; i < ARRAY_SIZE(pool->pools); ++i)
         assert( list_empty( &pool->pools[i] ) );
+
+    while ((ptr = list_head( &pool->simple_freelist )))
+    {
+        struct threadpool_object *object = LIST_ENTRY( ptr, struct threadpool_object, pool_entry );
+        list_remove( ptr );
+        pool->simple_freelist_count--;
+        RtlFreeHeap( GetProcessHeap(), 0, object );
+    }
+    assert( !pool->simple_freelist_count );
 
     pool->cs.DebugInfo->Spare[0] = 0;
     RtlDeleteCriticalSection( &pool->cs );
 
     RtlFreeHeap( GetProcessHeap(), 0, pool );
     return TRUE;
+}
+
+static NTSTATUS tp_get_default_threadpool( struct threadpool **out )
+{
+    struct threadpool *pool = tp_read_ptr_acquire( &default_threadpool );
+
+    if (!pool)
+    {
+        NTSTATUS status = tp_threadpool_alloc( &pool );
+        if (status != STATUS_SUCCESS)
+            return status;
+
+        if (InterlockedCompareExchangePointer( (void **)&default_threadpool, pool, NULL ) != NULL)
+        {
+            tp_threadpool_shutdown( pool );
+            tp_threadpool_release( pool );
+            pool = tp_read_ptr_acquire( &default_threadpool );
+        }
+    }
+
+    *out = pool;
+    return STATUS_SUCCESS;
 }
 
 /***********************************************************************
@@ -1790,40 +2069,38 @@ static NTSTATUS tp_threadpool_lock( struct threadpool **out, TP_CALLBACK_ENVIRON
 
     if (!pool)
     {
-        if (!default_threadpool)
-        {
-            status = tp_threadpool_alloc( &pool );
-            if (status != STATUS_SUCCESS)
-                return status;
-
-            if (InterlockedCompareExchangePointer( (void *)&default_threadpool, pool, NULL ) != NULL)
-            {
-                tp_threadpool_shutdown( pool );
-                tp_threadpool_release( pool );
-            }
-        }
-
-        pool = default_threadpool;
+        status = tp_get_default_threadpool( &pool );
+        if (status != STATUS_SUCCESS)
+            return status;
     }
 
     RtlEnterCriticalSection( &pool->cs );
 
-    /* Make sure that the threadpool has at least one thread. */
-    if (!pool->num_workers)
-        status = tp_new_worker_thread( pool );
+    /* Make sure that the threadpool has at least one thread without holding pool->cs
+     * across RtlCreateUserThread(). */
+    while (!pool->num_workers)
+    {
+        TP_POOL_STACK_INFORMATION stack_info = pool->stack_info;
+        pool->num_workers++;
+        InterlockedIncrement( &pool->refcount );
+        RtlLeaveCriticalSection( &pool->cs );
+
+        status = tp_spawn_worker_thread_unlocked( pool, &stack_info );
+        if (status != STATUS_SUCCESS)
+        {
+            tp_rollback_worker_spawn( pool );
+            return status;
+        }
+
+        RtlEnterCriticalSection( &pool->cs );
+    }
 
     /* Keep a reference, and increment objcount to ensure that the
      * last thread doesn't terminate. */
-    if (status == STATUS_SUCCESS)
-    {
-        InterlockedIncrement( &pool->refcount );
-        pool->objcount++;
-    }
+    InterlockedIncrement( &pool->refcount );
+    pool->objcount++;
 
     RtlLeaveCriticalSection( &pool->cs );
-
-    if (status != STATUS_SUCCESS)
-        return status;
 
     *out = pool;
     return STATUS_SUCCESS;
@@ -1858,7 +2135,8 @@ static NTSTATUS tp_group_alloc( struct threadpool_group **out )
     group->refcount     = 1;
     group->shutdown     = FALSE;
 
-    RtlInitializeCriticalSectionEx( &group->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
+    RtlInitializeCriticalSectionEx( &group->cs, THREADPOOL_CS_SPIN_COUNT,
+                                    RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO );
     group->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": threadpool_group.cs");
 
     list_init( &group->members );
@@ -1913,6 +2191,7 @@ static void tp_object_initialize( struct threadpool_object *object, struct threa
 
     object->refcount                = 1;
     object->shutdown                = FALSE;
+    object->holds_pool_ref          = TRUE;
 
     object->pool                    = pool;
     object->group                   = NULL;
@@ -1933,6 +2212,8 @@ static void tp_object_initialize( struct threadpool_object *object, struct threa
     object->num_pending_callbacks   = 0;
     object->num_running_callbacks   = 0;
     object->num_associated_callbacks = 0;
+    object->num_finished_waiters    = 0;
+    object->num_group_finished_waiters = 0;
     object->update_serial           = 0;
 
     if (environment)
@@ -1987,10 +2268,31 @@ static void tp_object_initialize( struct threadpool_object *object, struct threa
         tp_object_release( object );
 }
 
-static void tp_object_prio_queue( struct threadpool_object *object )
+/***********************************************************************
+ *           tp_object_submit_locked    (internal)
+ *
+ * Enqueues a threadpool object callback while holding object->pool->cs
+ * and records any wake/spawn action to execute once pool->cs is dropped.
+ */
+static void tp_object_submit_locked( struct threadpool_object *object, BOOL signaled,
+                                     struct tp_pool_action *action )
 {
-    ++object->pool->num_busy_workers;
-    list_add_tail( &object->pool->pools[object->priority], &object->pool_entry );
+    struct threadpool *pool = object->pool;
+
+    assert( !object->shutdown );
+    assert( !pool->shutdown );
+
+    /* Queue work item and increment refcount. */
+    InterlockedIncrement( &object->refcount );
+    if (!object->num_pending_callbacks++)
+        list_add_tail( &pool->pools[object->priority], &object->pool_entry );
+    pool->num_pending_items++;
+
+    /* Count how often the object was signaled. */
+    if (object->type == TP_OBJECT_TYPE_WAIT && signaled)
+        object->u.wait.signaled++;
+
+    tp_pool_plan_wakeup_locked( pool, object->may_run_long, action );
 }
 
 /***********************************************************************
@@ -2002,66 +2304,13 @@ static void tp_object_prio_queue( struct threadpool_object *object )
 static void tp_object_submit( struct threadpool_object *object, BOOL signaled )
 {
     struct threadpool *pool = object->pool;
-    NTSTATUS status = STATUS_UNSUCCESSFUL;
-
-    assert( !object->shutdown );
-    assert( !pool->shutdown );
+    struct tp_pool_action action;
 
     RtlEnterCriticalSection( &pool->cs );
-
-    /* Start new worker threads if required. */
-    if (pool->num_busy_workers >= pool->num_workers &&
-        pool->num_workers < pool->max_workers)
-        status = tp_new_worker_thread( pool );
-
-    /* Queue work item and increment refcount. */
-    InterlockedIncrement( &object->refcount );
-    if (!object->num_pending_callbacks++)
-        tp_object_prio_queue( object );
-
-    /* Count how often the object was signaled. */
-    if (object->type == TP_OBJECT_TYPE_WAIT && signaled)
-        object->u.wait.signaled++;
-
-    /* No new thread started - wake up one existing thread. */
-    if (status != STATUS_SUCCESS)
-    {
-        assert( pool->num_workers > 0 );
-        RtlWakeConditionVariable( &pool->update_event );
-    }
-
-    RtlLeaveCriticalSection( &pool->cs );
-}
-
-/***********************************************************************
- *           tp_object_cancel    (internal)
- *
- * Cancels all currently pending callbacks for a specific object.
- */
-static void tp_object_cancel( struct threadpool_object *object )
-{
-    struct threadpool *pool = object->pool;
-    LONG pending_callbacks = 0;
-
-    RtlEnterCriticalSection( &pool->cs );
-    if (object->num_pending_callbacks)
-    {
-        pending_callbacks = object->num_pending_callbacks;
-        object->num_pending_callbacks = 0;
-        list_remove( &object->pool_entry );
-
-        if (object->type == TP_OBJECT_TYPE_WAIT)
-            object->u.wait.signaled = 0;
-    }
-    if (object->type == TP_OBJECT_TYPE_IO)
-    {
-        object->u.io.skipped_count += object->u.io.pending_count;
-        object->u.io.pending_count = 0;
-    }
+    tp_object_submit_locked( object, signaled, &action );
     RtlLeaveCriticalSection( &pool->cs );
 
-    while (pending_callbacks--)
-        tp_object_release( object );
+    tp_pool_execute_action_unlocked( &action );
 }
 
 static BOOL object_is_finished( struct threadpool_object *object, BOOL group )
@@ -2078,6 +2327,58 @@ static BOOL object_is_finished( struct threadpool_object *object, BOOL group )
 }
 
 /***********************************************************************
+ *           tp_object_cancel    (internal)
+ *
+ * Cancels all currently pending callbacks for a specific object.
+ */
+static void tp_object_cancel( struct threadpool_object *object )
+{
+    struct threadpool *pool = object->pool;
+    LONG pending_callbacks = 0;
+    BOOL wake_group = FALSE, wake_finished = FALSE;
+
+    RtlEnterCriticalSection( &pool->cs );
+    if (object->num_pending_callbacks)
+    {
+        pending_callbacks = object->num_pending_callbacks;
+        object->num_pending_callbacks = 0;
+        assert( pool->num_pending_items >= pending_callbacks );
+        pool->num_pending_items -= pending_callbacks;
+        list_remove( &object->pool_entry );
+
+        if (object->type == TP_OBJECT_TYPE_WAIT)
+            object->u.wait.signaled = 0;
+        else if (object->type == TP_OBJECT_TYPE_IO)
+        {
+            assert( object->u.io.completion_count >= (unsigned int)pending_callbacks );
+            object->u.io.completion_count -= pending_callbacks;
+        }
+    }
+    if (object->type == TP_OBJECT_TYPE_IO)
+    {
+        object->u.io.skipped_count += object->u.io.pending_count;
+        object->u.io.pending_count = 0;
+    }
+    if (object->num_group_finished_waiters && object_is_finished( object, TRUE ))
+        wake_group = TRUE;
+    if (object->num_finished_waiters && object_is_finished( object, FALSE ))
+        wake_finished = TRUE;
+    if ((wake_group || wake_finished) && !pending_callbacks)
+        InterlockedIncrement( &object->refcount );
+    RtlLeaveCriticalSection( &pool->cs );
+
+    if (wake_group)
+        RtlWakeAllConditionVariable( &object->group_finished_event );
+    if (wake_finished)
+        RtlWakeAllConditionVariable( &object->finished_event );
+    if ((wake_group || wake_finished) && !pending_callbacks)
+        tp_object_release( object );
+
+    while (pending_callbacks--)
+        tp_object_release( object );
+}
+
+/***********************************************************************
  *           tp_object_wait    (internal)
  *
  * Waits until all pending and running callbacks of a specific object
@@ -2088,12 +2389,45 @@ static void tp_object_wait( struct threadpool_object *object, BOOL group_wait )
     struct threadpool *pool = object->pool;
 
     RtlEnterCriticalSection( &pool->cs );
-    while (!object_is_finished( object, group_wait ))
+    if (!object_is_finished( object, group_wait ))
     {
-        if (group_wait)
-            RtlSleepConditionVariableCS( &object->group_finished_event, &pool->cs, NULL );
-        else
-            RtlSleepConditionVariableCS( &object->finished_event, &pool->cs, NULL );
+        LONG *waiters = group_wait ? &object->num_group_finished_waiters : &object->num_finished_waiters;
+        RTL_CONDITION_VARIABLE *event = group_wait ? &object->group_finished_event : &object->finished_event;
+
+        (*waiters)++;
+        do
+        {
+            LARGE_INTEGER timeout, *timeout_ptr = NULL;
+            ULONG prev_completed = pool->completed_callbacks;
+
+            if (pool->num_pending_items > 0 &&
+                pool->num_workers >= pool->fast_max_workers &&
+                pool->num_workers < pool->max_workers)
+            {
+                timeout.QuadPart = (LONGLONG)THREADPOOL_OVERSUB_SPAWN_MS * -10000;
+                timeout_ptr = &timeout;
+            }
+
+            if (RtlSleepConditionVariableCS( event, &pool->cs, timeout_ptr ) == STATUS_TIMEOUT &&
+                !pool->shutdown &&
+                pool->num_pending_items > 0 &&
+                pool->num_running_workers >= pool->num_workers &&
+                pool->num_workers < pool->max_workers &&
+                pool->completed_callbacks == prev_completed)
+            {
+                TP_POOL_STACK_INFORMATION stack_info = pool->stack_info;
+                pool->num_workers++;
+                InterlockedIncrement( &pool->refcount );
+                RtlLeaveCriticalSection( &pool->cs );
+
+                if (tp_spawn_worker_thread_unlocked( pool, &stack_info ) != STATUS_SUCCESS)
+                    tp_rollback_worker_spawn( pool );
+
+                RtlEnterCriticalSection( &pool->cs );
+            }
+        }
+        while (!object_is_finished( object, group_wait ));
+        (*waiters)--;
     }
     RtlLeaveCriticalSection( &pool->cs );
 }
@@ -2137,15 +2471,13 @@ static void tp_wait_close_duped_handle( struct threadpool_object *wait )
 }
 
 /***********************************************************************
- *           tp_object_release    (internal)
+ *           tp_object_destroy    (internal)
  *
- * Releases a reference to a threadpool object.
+ * Destroys a threadpool object whose reference count has reached zero.
+ * Must be called without holding object->pool->cs.
  */
-static BOOL tp_object_release( struct threadpool_object *object )
+static void tp_object_destroy( struct threadpool_object *object )
 {
-    if (InterlockedDecrement( &object->refcount ))
-        return FALSE;
-
     TRACE( "destroying object %p of type %u\n", object, object->type );
 
     assert( object->shutdown );
@@ -2171,8 +2503,11 @@ static BOOL tp_object_release( struct threadpool_object *object )
 
     if (object->type == TP_OBJECT_TYPE_WAIT)
         tp_wait_close_duped_handle( object );
+    else if (object->type == TP_OBJECT_TYPE_IO)
+        RtlFreeHeap( GetProcessHeap(), 0, object->u.io.completions );
 
-    tp_threadpool_unlock( object->pool );
+    if (object->holds_pool_ref)
+        tp_threadpool_unlock( object->pool );
 
     if (object->race_dll)
         LdrUnloadDll( object->race_dll );
@@ -2181,6 +2516,19 @@ static BOOL tp_object_release( struct threadpool_object *object )
         NtSetEvent( object->completed_event, NULL );
 
     RtlFreeHeap( GetProcessHeap(), 0, object );
+}
+
+/***********************************************************************
+ *           tp_object_release    (internal)
+ *
+ * Releases a reference to a threadpool object.
+ */
+static BOOL tp_object_release( struct threadpool_object *object )
+{
+    if (InterlockedDecrement( &object->refcount ))
+        return FALSE;
+
+    tp_object_destroy( object );
     return TRUE;
 }
 
@@ -2204,13 +2552,15 @@ static struct list *threadpool_get_next_item( const struct threadpool *pool )
  * Executes a threadpool object callback, object->pool->cs has to be
  * held.
  */
-static void tp_object_execute( struct threadpool_object *object, BOOL wait_thread )
+static void tp_object_execute( struct threadpool_object *object, BOOL wait_thread,
+                               BOOL *wake_group_out, BOOL *wake_finished_out )
 {
     TP_CALLBACK_INSTANCE *callback_instance;
     struct threadpool_instance instance;
     struct io_completion completion;
     struct threadpool *pool = object->pool;
     TP_WAIT_RESULT wait_result = 0;
+    BOOL wake_group = FALSE, wake_finished = FALSE;
     NTSTATUS status;
 
     object->num_pending_callbacks--;
@@ -2228,6 +2578,8 @@ static void tp_object_execute( struct threadpool_object *object, BOOL wait_threa
     }
 
     /* Leave critical section and do the actual callback. */
+    if (!wait_thread)
+        pool->num_running_workers++;
     object->num_associated_callbacks++;
     object->num_running_callbacks++;
     RtlLeaveCriticalSection( &pool->cs );
@@ -2254,6 +2606,15 @@ static void tp_object_execute( struct threadpool_object *object, BOOL wait_threa
                    object->u.simple.callback, callback_instance, object->userdata );
             object->u.simple.callback( callback_instance, object->userdata );
             TRACE( "callback %p returned\n", object->u.simple.callback );
+            break;
+        }
+
+        case TP_OBJECT_TYPE_RTL_WORK:
+        {
+            TRACE( "executing work item %p(%p)\n",
+                   object->u.rtl_work.callback, object->userdata );
+            object->u.rtl_work.callback( object->userdata );
+            TRACE( "work item %p returned\n", object->u.rtl_work.callback );
             break;
         }
 
@@ -2338,23 +2699,37 @@ skip_cleanup:
     if (wait_thread) RtlEnterCriticalSection( &waitqueue.cs );
     RtlEnterCriticalSection( &pool->cs );
 
-    /* Simple callbacks are automatically shutdown after execution. */
-    if (object->type == TP_OBJECT_TYPE_SIMPLE)
+    if (!wait_thread)
     {
-        tp_object_prepare_shutdown( object );
-        object->shutdown = TRUE;
+        assert( pool->num_running_workers > 0 );
+        pool->num_running_workers--;
+        pool->completed_callbacks++;
     }
 
+    /* Simple callbacks are automatically shutdown after execution. */
+    if (object->type == TP_OBJECT_TYPE_SIMPLE || object->type == TP_OBJECT_TYPE_RTL_WORK)
+        object->shutdown = TRUE;
+
     object->num_running_callbacks--;
-    if (object_is_finished( object, TRUE ))
-        RtlWakeAllConditionVariable( &object->group_finished_event );
+    if (object->num_group_finished_waiters && object_is_finished( object, TRUE ))
+        wake_group = TRUE;
 
     if (instance.associated)
     {
         object->num_associated_callbacks--;
-        if (object_is_finished( object, FALSE ))
-            RtlWakeAllConditionVariable( &object->finished_event );
+        if (object->num_finished_waiters && object_is_finished( object, FALSE ))
+            wake_finished = TRUE;
     }
+
+    if (wake_group_out)
+        *wake_group_out = wake_group;
+    else if (wake_group)
+        RtlWakeAllConditionVariable( &object->group_finished_event );
+
+    if (wake_finished_out)
+        *wake_finished_out = wake_finished;
+    else if (wake_finished)
+        RtlWakeAllConditionVariable( &object->finished_event );
 }
 
 /***********************************************************************
@@ -2375,20 +2750,58 @@ static void CALLBACK threadpool_worker_proc( void *param )
         while ((ptr = threadpool_get_next_item( pool )))
         {
             struct threadpool_object *object = LIST_ENTRY( ptr, struct threadpool_object, pool_entry );
+            BOOL wake_group = FALSE, wake_finished = FALSE;
+
             assert( object->num_pending_callbacks > 0 );
+            assert( pool->num_pending_items > 0 );
 
             /* If further pending callbacks are queued, move the work item to
              * the end of the pool list. Otherwise remove it from the pool. */
             list_remove( &object->pool_entry );
             if (object->num_pending_callbacks > 1)
-                tp_object_prio_queue( object );
+                list_add_tail( &pool->pools[object->priority], &object->pool_entry );
 
-            tp_object_execute( object, FALSE );
+            pool->num_pending_items--;
+            tp_object_execute( object, FALSE, &wake_group, &wake_finished );
 
-            assert(pool->num_busy_workers);
-            pool->num_busy_workers--;
+            if (!object->holds_pool_ref)
+            {
+                assert( object->refcount == 1 );
+                assert( !wake_group && !wake_finished );
+                pool->objcount--;
+                if (pool->simple_freelist_count < THREADPOOL_SIMPLE_FREELIST_MAX)
+                {
+                    list_add_head( &pool->simple_freelist, &object->pool_entry );
+                    pool->simple_freelist_count++;
+                }
+                else
+                {
+                    RtlLeaveCriticalSection( &pool->cs );
+                    RtlFreeHeap( GetProcessHeap(), 0, object );
+                    RtlEnterCriticalSection( &pool->cs );
+                }
+                continue;
+            }
 
-            tp_object_release( object );
+            if (wake_group || wake_finished)
+            {
+                /* Keep our reference to object until after waking waiters outside pool->cs. */
+                RtlLeaveCriticalSection( &pool->cs );
+                if (wake_group)
+                    RtlWakeAllConditionVariable( &object->group_finished_event );
+                if (wake_finished)
+                    RtlWakeAllConditionVariable( &object->finished_event );
+                tp_object_release( object );
+                RtlEnterCriticalSection( &pool->cs );
+            }
+            else if (!InterlockedDecrement( &object->refcount ))
+            {
+                /* Run final destruction outside pool->cs to avoid holding pool->cs across
+                 * group->cs, LdrUnloadDll, NtSetEvent, and RtlFreeHeap. */
+                RtlLeaveCriticalSection( &pool->cs );
+                tp_object_destroy( object );
+                RtlEnterCriticalSection( &pool->cs );
+            }
         }
 
         /* Shutdown worker thread if requested. */
@@ -2401,11 +2814,19 @@ static void CALLBACK threadpool_worker_proc( void *param )
          * min_workers == 0, then objcount is used to detect if the last thread
          * can be terminated. */
         timeout.QuadPart = pool->timeout;
-        if (RtlSleepConditionVariableCS( &pool->update_event, &pool->cs, &timeout ) == STATUS_TIMEOUT &&
-            !threadpool_get_next_item( pool ) && (pool->num_workers > max( pool->min_workers, 1 ) ||
-            (!pool->min_workers && !pool->objcount)))
+        pool->num_sleepers++;
         {
-            break;
+            NTSTATUS wait_status = RtlSleepConditionVariableCS( &pool->update_event, &pool->cs, &timeout );
+            pool->num_sleepers--;
+            if (pool->num_pending_wakes > 0)
+                pool->num_pending_wakes--;
+
+            if (wait_status == STATUS_TIMEOUT &&
+                !threadpool_get_next_item( pool ) && (pool->num_workers > max( pool->min_workers, 1 ) ||
+                (!pool->min_workers && !pool->objcount)))
+            {
+                break;
+            }
         }
     }
     pool->num_workers--;
@@ -2453,8 +2874,9 @@ NTSTATUS WINAPI TpAllocIoCompletion( TP_IO **out, HANDLE file, PTP_IO_CALLBACK c
     {
         tp_threadpool_unlock( pool );
         RtlFreeHeap( GetProcessHeap(), 0, object );
-        return status;
+        return STATUS_NO_MEMORY;
     }
+    object->u.io.completion_max = 8;
 
     if ((status = tp_ioqueue_lock( object, file )))
     {
@@ -2606,6 +3028,7 @@ NTSTATUS WINAPI TpAllocWork( TP_WORK **out, PTP_WORK_CALLBACK callback, PVOID us
 void WINAPI TpCancelAsyncIoOperation( TP_IO *io )
 {
     struct threadpool_object *this = impl_from_TP_IO( io );
+    BOOL wake_group = FALSE, wake_finished = FALSE;
 
     TRACE( "%p\n", io );
 
@@ -2614,12 +3037,21 @@ void WINAPI TpCancelAsyncIoOperation( TP_IO *io )
     TRACE("pending_count %u.\n", this->u.io.pending_count);
 
     this->u.io.pending_count--;
-    if (object_is_finished( this, TRUE ))
-        RtlWakeAllConditionVariable( &this->group_finished_event );
-    if (object_is_finished( this, FALSE ))
-        RtlWakeAllConditionVariable( &this->finished_event );
+    if (this->num_group_finished_waiters && object_is_finished( this, TRUE ))
+        wake_group = TRUE;
+    if (this->num_finished_waiters && object_is_finished( this, FALSE ))
+        wake_finished = TRUE;
+    if (wake_group || wake_finished)
+        InterlockedIncrement( &this->refcount );
 
     RtlLeaveCriticalSection( &this->pool->cs );
+
+    if (wake_group)
+        RtlWakeAllConditionVariable( &this->group_finished_event );
+    if (wake_finished)
+        RtlWakeAllConditionVariable( &this->finished_event );
+    if (wake_group || wake_finished)
+        tp_object_release( this );
 }
 
 /***********************************************************************
@@ -2643,6 +3075,8 @@ NTSTATUS WINAPI TpCallbackMayRunLong( TP_CALLBACK_INSTANCE *instance )
     struct threadpool_instance *this = impl_from_TP_CALLBACK_INSTANCE( instance );
     struct threadpool_object *object = this->object;
     struct threadpool *pool;
+    TP_POOL_STACK_INFORMATION stack_info;
+    BOOL spawn_worker = FALSE;
     NTSTATUS status = STATUS_SUCCESS;
 
     TRACE( "%p\n", instance );
@@ -2659,12 +3093,15 @@ NTSTATUS WINAPI TpCallbackMayRunLong( TP_CALLBACK_INSTANCE *instance )
     pool = object->pool;
     RtlEnterCriticalSection( &pool->cs );
 
-    /* Start new worker threads if required. */
-    if (pool->num_busy_workers >= pool->num_workers)
+    /* Start new worker threads if required without holding pool->cs across thread creation. */
+    if (pool->num_running_workers + pool->num_pending_items >= pool->num_workers)
     {
         if (pool->num_workers < pool->max_workers)
         {
-            status = tp_new_worker_thread( pool );
+            pool->num_workers++;
+            InterlockedIncrement( &pool->refcount );
+            stack_info = pool->stack_info;
+            spawn_worker = TRUE;
         }
         else
         {
@@ -2673,6 +3110,14 @@ NTSTATUS WINAPI TpCallbackMayRunLong( TP_CALLBACK_INSTANCE *instance )
     }
 
     RtlLeaveCriticalSection( &pool->cs );
+
+    if (spawn_worker)
+    {
+        status = tp_spawn_worker_thread_unlocked( pool, &stack_info );
+        if (status != STATUS_SUCCESS)
+            tp_rollback_worker_spawn( pool );
+    }
+
     this->may_run_long = TRUE;
     return status;
 }
@@ -2740,6 +3185,7 @@ VOID WINAPI TpDisassociateCallback( TP_CALLBACK_INSTANCE *instance )
     struct threadpool_instance *this = impl_from_TP_CALLBACK_INSTANCE( instance );
     struct threadpool_object *object = this->object;
     struct threadpool *pool;
+    BOOL wake_finished = FALSE;
 
     TRACE( "%p\n", instance );
 
@@ -2756,10 +3202,14 @@ VOID WINAPI TpDisassociateCallback( TP_CALLBACK_INSTANCE *instance )
     RtlEnterCriticalSection( &pool->cs );
 
     object->num_associated_callbacks--;
-    if (object_is_finished( object, FALSE ))
-        RtlWakeAllConditionVariable( &object->finished_event );
+    if (object->num_finished_waiters && object_is_finished( object, FALSE ))
+        wake_finished = TRUE;
 
     RtlLeaveCriticalSection( &pool->cs );
+
+    if (wake_finished)
+        RtlWakeAllConditionVariable( &object->finished_event );
+
     this->associated = FALSE;
 }
 
@@ -2963,6 +3413,8 @@ VOID WINAPI TpSetPoolMaxThreads( TP_POOL *pool, DWORD maximum )
     RtlEnterCriticalSection( &this->cs );
     this->max_workers = max( maximum, 1 );
     this->min_workers = min( this->min_workers, this->max_workers );
+    this->fast_max_workers = (this->max_workers <= 32) ? this->max_workers
+                                                       : tp_default_fast_max_workers( this->max_workers );
     RtlLeaveCriticalSection( &this->cs );
 }
 
@@ -2978,21 +3430,29 @@ BOOL WINAPI TpSetPoolMinThreads( TP_POOL *pool, DWORD minimum )
 
     RtlEnterCriticalSection( &this->cs );
 
-    while (this->num_workers < minimum)
+    while (this->num_workers < (int)minimum)
     {
-        status = tp_new_worker_thread( this );
+        TP_POOL_STACK_INFORMATION stack_info = this->stack_info;
+        this->num_workers++;
+        InterlockedIncrement( &this->refcount );
+        RtlLeaveCriticalSection( &this->cs );
+
+        status = tp_spawn_worker_thread_unlocked( this, &stack_info );
         if (status != STATUS_SUCCESS)
-            break;
+        {
+            tp_rollback_worker_spawn( this );
+            return FALSE;
+        }
+
+        RtlEnterCriticalSection( &this->cs );
     }
 
-    if (status == STATUS_SUCCESS)
-    {
-        this->min_workers = minimum;
-        this->max_workers = max( this->min_workers, this->max_workers );
-    }
+    this->min_workers = minimum;
+    this->max_workers = max( this->min_workers, this->max_workers );
+    this->fast_max_workers = max( this->fast_max_workers, this->min_workers );
 
     RtlLeaveCriticalSection( &this->cs );
-    return !status;
+    return TRUE;
 }
 
 /***********************************************************************
@@ -3017,6 +3477,7 @@ VOID WINAPI TpSetTimer( TP_TIMER *timer, LARGE_INTEGER *timeout, LONG period, LO
     struct threadpool_object *this = impl_from_TP_TIMER( timer );
     struct threadpool_object *other_timer;
     BOOL submit_timer = FALSE;
+    BOOL wake_timer = FALSE;
     ULONGLONG timestamp;
 
     TRACE( "%p %p %lu %lu\n", timer, timeout, period, window_length );
@@ -3076,12 +3537,15 @@ VOID WINAPI TpSetTimer( TP_TIMER *timer, LARGE_INTEGER *timeout, LONG period, LO
 
         /* Wake up the timer thread when the timeout has to be updated. */
         if (list_head( &timerqueue.pending_timers ) == &this->u.timer.timer_entry )
-            RtlWakeAllConditionVariable( &timerqueue.update_event );
+            wake_timer = TRUE;
 
         this->u.timer.timer_pending = TRUE;
     }
 
     RtlLeaveCriticalSection( &timerqueue.cs );
+
+    if (wake_timer)
+        RtlWakeAllConditionVariable( &timerqueue.update_event );
 
     if (submit_timer)
        tp_object_submit( this, FALSE );
@@ -3150,6 +3614,155 @@ VOID WINAPI TpSetWait( TP_WAIT *wait, HANDLE handle, LARGE_INTEGER *timeout )
     RtlLeaveCriticalSection( &waitqueue.cs );
 }
 
+static NTSTATUS tp_simple_try_post_fast( enum threadpool_objtype type,
+                                         PTP_SIMPLE_CALLBACK simple_cb,
+                                         PRTL_WORK_ITEM_ROUTINE rtl_cb,
+                                         PVOID userdata, TP_CALLBACK_ENVIRON *environment )
+{
+    PTP_SIMPLE_CALLBACK finalization_callback = NULL;
+    TP_CALLBACK_PRIORITY priority = TP_CALLBACK_PRIORITY_NORMAL;
+    struct threadpool_object *object = NULL;
+    struct threadpool *pool = NULL;
+    struct tp_pool_action action;
+    BOOL may_run_long = FALSE;
+    struct list *ptr;
+    NTSTATUS status;
+
+    assert( type == TP_OBJECT_TYPE_SIMPLE || type == TP_OBJECT_TYPE_RTL_WORK );
+
+    if (environment)
+    {
+        if (environment->Version == 3)
+        {
+            TP_CALLBACK_ENVIRON_V3 *environment3 = (TP_CALLBACK_ENVIRON_V3 *)environment;
+
+            switch (environment3->CallbackPriority)
+            {
+                case TP_CALLBACK_PRIORITY_HIGH:
+                case TP_CALLBACK_PRIORITY_NORMAL:
+                case TP_CALLBACK_PRIORITY_LOW:
+                    priority = environment3->CallbackPriority;
+                    break;
+                default:
+                    return STATUS_INVALID_PARAMETER;
+            }
+        }
+        else if (environment->Version != 1)
+        {
+            FIXME( "unsupported environment version %lu\n", environment->Version );
+        }
+
+        if (environment->ActivationContext)
+            FIXME( "activation context not supported yet\n" );
+
+        if (environment->u.s.Persistent)
+            FIXME( "persistent threads not supported yet\n" );
+
+        pool = (struct threadpool *)environment->Pool;
+        finalization_callback = environment->FinalizationCallback;
+        may_run_long = environment->u.s.LongFunction != 0;
+    }
+
+    if (!pool)
+    {
+        status = tp_get_default_threadpool( &pool );
+        if (status != STATUS_SUCCESS)
+            return status;
+    }
+
+    RtlEnterCriticalSection( &pool->cs );
+
+    while (!pool->num_workers)
+    {
+        TP_POOL_STACK_INFORMATION stack_info = pool->stack_info;
+        pool->num_workers++;
+        InterlockedIncrement( &pool->refcount );
+        RtlLeaveCriticalSection( &pool->cs );
+
+        status = tp_spawn_worker_thread_unlocked( pool, &stack_info );
+        if (status != STATUS_SUCCESS)
+        {
+            tp_rollback_worker_spawn( pool );
+            return status;
+        }
+
+        RtlEnterCriticalSection( &pool->cs );
+    }
+
+    if ((ptr = list_head( &pool->simple_freelist )))
+    {
+        list_remove( ptr );
+        pool->simple_freelist_count--;
+        object = LIST_ENTRY( ptr, struct threadpool_object, pool_entry );
+    }
+    else
+    {
+        RtlLeaveCriticalSection( &pool->cs );
+        object = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*object) );
+        if (!object)
+            return STATUS_NO_MEMORY;
+
+        RtlEnterCriticalSection( &pool->cs );
+        while (!pool->num_workers)
+        {
+            TP_POOL_STACK_INFORMATION stack_info = pool->stack_info;
+            pool->num_workers++;
+            InterlockedIncrement( &pool->refcount );
+            RtlLeaveCriticalSection( &pool->cs );
+
+            status = tp_spawn_worker_thread_unlocked( pool, &stack_info );
+            if (status != STATUS_SUCCESS)
+            {
+                tp_rollback_worker_spawn( pool );
+                RtlFreeHeap( GetProcessHeap(), 0, object );
+                return status;
+            }
+
+            RtlEnterCriticalSection( &pool->cs );
+        }
+    }
+
+    assert( !pool->shutdown );
+
+    object->win32_callback             = NULL;
+    object->refcount                   = 1;
+    object->shutdown                   = FALSE;
+    object->holds_pool_ref             = FALSE;
+    object->type                       = type;
+    object->pool                       = pool;
+    object->group                      = NULL;
+    object->userdata                   = userdata;
+    object->group_cancel_callback      = NULL;
+    object->finalization_callback      = finalization_callback;
+    object->may_run_long               = may_run_long;
+    object->race_dll                   = NULL;
+    object->priority                   = priority;
+    object->is_group_member            = FALSE;
+    RtlInitializeConditionVariable( &object->finished_event );
+    RtlInitializeConditionVariable( &object->group_finished_event );
+    object->completed_event            = NULL;
+    object->num_pending_callbacks      = 1;
+    object->num_running_callbacks      = 0;
+    object->num_associated_callbacks   = 0;
+    object->num_finished_waiters       = 0;
+    object->num_group_finished_waiters = 0;
+    object->update_serial              = 0;
+    if (type == TP_OBJECT_TYPE_SIMPLE)
+        object->u.simple.callback = simple_cb;
+    else
+        object->u.rtl_work.callback = rtl_cb;
+
+    list_add_tail( &pool->pools[priority], &object->pool_entry );
+    pool->objcount++;
+    pool->num_pending_items++;
+
+    tp_pool_plan_wakeup_locked( pool, may_run_long, &action );
+    RtlLeaveCriticalSection( &pool->cs );
+
+    tp_pool_execute_action_unlocked( &action );
+    return STATUS_SUCCESS;
+}
+
 /***********************************************************************
  *           TpSimpleTryPost    (NTDLL.@)
  */
@@ -3161,6 +3774,9 @@ NTSTATUS WINAPI TpSimpleTryPost( PTP_SIMPLE_CALLBACK callback, PVOID userdata,
     NTSTATUS status;
 
     TRACE( "%p %p %p\n", callback, userdata, environment );
+
+    if (!environment || (!environment->CleanupGroup && !environment->RaceDll))
+        return tp_simple_try_post_fast( TP_OBJECT_TYPE_SIMPLE, callback, NULL, userdata, environment );
 
     object = RtlAllocateHeap( GetProcessHeap(), 0, sizeof(*object) );
     if (!object)

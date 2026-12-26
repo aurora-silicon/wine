@@ -920,20 +920,37 @@ static struct futex_queue futex_queues[256];
 
 static struct futex_queue *get_futex_queue( const void *addr )
 {
-    ULONG_PTR val = (ULONG_PTR)addr;
-
-    return &futex_queues[(val >> 4) % ARRAY_SIZE(futex_queues)];
+    ULONG_PTR val = (ULONG_PTR)addr >> 4;
+#ifdef _WIN64
+    return &futex_queues[((val * 0x9e3779b97f4a7c15ULL) >> 56) % ARRAY_SIZE(futex_queues)];
+#else
+    return &futex_queues[((val * 0x9e3779b1U) >> 24) % ARRAY_SIZE(futex_queues)];
+#endif
 }
 
 static void spin_lock( LONG *lock )
 {
-    while (InterlockedCompareExchange( lock, -1, 0 ))
-        YieldProcessor();
+    for (;;)
+    {
+        LONG expected = 0;
+
+        if (__atomic_compare_exchange_n( lock, &expected, -1, FALSE,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ))
+            return;
+        while (__atomic_load_n( lock, __ATOMIC_RELAXED ))
+        {
+#if defined(__aarch64__) || defined(__arm64ec__)
+            __asm__ __volatile__( "isb" ::: "memory" );
+#else
+            YieldProcessor();
+#endif
+        }
+    }
 }
 
 static void spin_unlock( LONG *lock )
 {
-    InterlockedExchange( lock, 0 );
+    __atomic_store_n( lock, 0, __ATOMIC_RELEASE );
 }
 
 static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )
@@ -941,13 +958,13 @@ static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )
     switch (size)
     {
         case 1:
-            return (*(const UCHAR *)addr == *(const UCHAR *)cmp);
+            return (*(const volatile UCHAR *)addr == *(const UCHAR *)cmp);
         case 2:
-            return (*(const USHORT *)addr == *(const USHORT *)cmp);
+            return (*(const volatile USHORT *)addr == *(const USHORT *)cmp);
         case 4:
-            return (*(const ULONG *)addr == *(const ULONG *)cmp);
+            return (*(const volatile ULONG *)addr == *(const ULONG *)cmp);
         case 8:
-            return (*(const ULONG64 *)addr == *(const ULONG64 *)cmp);
+            return (*(const volatile ULONG64 *)addr == *(const ULONG64 *)cmp);
     }
 
     return FALSE;
@@ -968,6 +985,12 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
     if (size != 1 && size != 2 && size != 4 && size != 8)
         return STATUS_INVALID_PARAMETER;
 
+    if (!compare_addr( addr, cmp, size ))
+    {
+        __atomic_thread_fence( __ATOMIC_ACQUIRE );
+        return STATUS_SUCCESS;
+    }
+
     entry.addr = addr;
     entry.tid = GetCurrentThreadId();
 
@@ -978,6 +1001,7 @@ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size
     if (!compare_addr( addr, cmp, size ))
     {
         spin_unlock( &queue->lock );
+        __atomic_thread_fence( __ATOMIC_ACQUIRE );
         return STATUS_SUCCESS;
     }
 

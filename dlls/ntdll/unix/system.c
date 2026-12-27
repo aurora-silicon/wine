@@ -1346,43 +1346,176 @@ static BOOL sysfs_count_list_elements(const char *filename, unsigned int *result
     return TRUE;
 }
 
+static BOOL parse_cpu_range(FILE *f, unsigned int *beg, unsigned int *end)
+{
+    int c;
+
+    if (fscanf(f, "%u", beg) != 1) return FALSE;
+    c = fgetc(f);
+    if (c == '-')
+    {
+        if (fscanf(f, "%u", end) != 1) return FALSE;
+        c = fgetc(f);
+    }
+    else *end = *beg;
+
+    while (c != EOF && c != ',' && c != '\n') c = fgetc(f);
+    return *end >= *beg;
+}
+
+static BOOL set_performance_core_bit(unsigned int cpu)
+{
+    if (cpu / 32 >= performance_cores_capacity)
+    {
+        unsigned int new_cap = performance_cores_capacity ? performance_cores_capacity * 2 : 16;
+        ULONG *p;
+
+        while (cpu / 32 >= new_cap)
+        {
+            if (new_cap > ~0u / 2) return FALSE;
+            new_cap *= 2;
+        }
+        p = realloc(performance_cores, new_cap * sizeof(ULONG));
+        if (!p) return FALSE;
+        memset(p + performance_cores_capacity, 0,
+               (new_cap - performance_cores_capacity) * sizeof(ULONG));
+        performance_cores = p;
+        performance_cores_capacity = new_cap;
+    }
+    performance_cores[cpu / 32] |= 1u << (cpu % 32);
+    return TRUE;
+}
+
+static BOOL is_performance_core(unsigned int cap, unsigned int max_cap,
+                                unsigned int freq, unsigned int max_freq, BOOL have_freqs)
+{
+    return (ULONGLONG)cap * 100 >= (ULONGLONG)max_cap * 65 &&
+           (!have_freqs || (ULONGLONG)freq * 100 >= (ULONGLONG)max_freq * 80);
+}
+
 static void fill_performance_core_info(void)
 {
     FILE *fpcore_list;
     unsigned int beg, end, i;
-    char op = ',';
-    ULONG *p;
 
     if (performance_cores_capacity) return;
 
     fpcore_list = fopen("/sys/devices/cpu_core/cpus", "r");
-    if (!fpcore_list) return;
-
-    performance_cores = calloc(16, sizeof(ULONG));
-    if (!performance_cores) goto done;
-    performance_cores_capacity = 16;
-
-    while (!feof(fpcore_list) && op == ',')
+    if (fpcore_list)
     {
-        if (!fscanf(fpcore_list, "%u %c ", &beg, &op)) break;
-        if (op == '-') fscanf(fpcore_list, "%u %c ", &end, &op);
-        else end = beg;
+        performance_cores = calloc(16, sizeof(ULONG));
+        if (!performance_cores) goto done;
+        performance_cores_capacity = 16;
 
-        for(i = beg; i <= end; i++)
+        while (parse_cpu_range(fpcore_list, &beg, &end))
         {
-            if (i / 32 >= performance_cores_capacity)
+            for (i = beg; i <= end; i++)
             {
-                p = realloc(performance_cores, performance_cores_capacity * 2 * sizeof(ULONG));
-                if (!p) goto done;
-                memset(p + performance_cores_capacity, 0, performance_cores_capacity * sizeof(ULONG));
-                performance_cores = p;
-                performance_cores_capacity *= 2;
+                if (!set_performance_core_bit(i)) goto done;
             }
-            performance_cores[i / 32] |= 1 << (i % 32);
         }
-    }
 done:
-    fclose(fpcore_list);
+        fclose(fpcore_list);
+        return;
+    }
+
+    {
+        static const unsigned int max_cpus = 1024;
+        unsigned int *caps, *freqs, found = 0, freq_found = 0;
+        unsigned int min_cap = ~0u, max_cap = 0, max_freq = 0, max_cpu = 0, perf_count = 0;
+        BOOL have_freqs;
+        FILE *fonline;
+
+        fonline = fopen("/sys/devices/system/cpu/online", "r");
+        if (!fonline) return;
+
+        caps = calloc(max_cpus, sizeof(*caps));
+        freqs = calloc(max_cpus, sizeof(*freqs));
+        if (!caps || !freqs)
+        {
+            fclose(fonline);
+            free(caps);
+            free(freqs);
+            return;
+        }
+
+        while (parse_cpu_range(fonline, &beg, &end))
+        {
+            if (beg >= max_cpus) continue;
+            if (end >= max_cpus) end = max_cpus - 1;
+            for (i = beg; i <= end; i++)
+            {
+                char path[80];
+                FILE *f;
+                unsigned int cap = 0, freq = 0;
+
+                if (caps[i]) continue;
+                snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpu_capacity", i);
+                f = fopen(path, "r");
+                if (!f) continue;
+                if (fscanf(f, "%u", &cap) == 1 && cap > 0)
+                {
+                    caps[i] = cap;
+                    if (cap < min_cap) min_cap = cap;
+                    if (cap > max_cap) max_cap = cap;
+                    if (i > max_cpu) max_cpu = i;
+                    found++;
+                    fclose(f);
+
+                    snprintf(path, sizeof(path),
+                             "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", i);
+                    f = fopen(path, "r");
+                    if (f)
+                    {
+                        if (fscanf(f, "%u", &freq) == 1 && freq > 0)
+                        {
+                            freqs[i] = freq;
+                            if (freq > max_freq) max_freq = freq;
+                            freq_found++;
+                        }
+                        fclose(f);
+                    }
+                    continue;
+                }
+                fclose(f);
+            }
+        }
+        fclose(fonline);
+
+        /* Classify a core as performance-class when its cpu_capacity is >= 65%
+         * of max_cap and (when cpufreq is readable for every counted CPU) its
+         * max clock is >= 80% of max_freq. Only populate performance_cores when
+         * genuine efficiency cores exist (0 < perf_count < found), so
+         * all-performance topologies (e.g. two fast tiers with no E-cores) stay
+         * homogeneous with EfficiencyClass = 0. */
+        have_freqs = (freq_found == found && max_freq > 0);
+        if (found >= 2 && max_cap > min_cap)
+        {
+            for (i = 0; i <= max_cpu; i++)
+            {
+                if (caps[i] && is_performance_core(caps[i], max_cap, freqs[i], max_freq, have_freqs))
+                    perf_count++;
+            }
+            if (perf_count > 0 && perf_count < found)
+            {
+                for (i = 0; i <= max_cpu; i++)
+                {
+                    if (caps[i] && is_performance_core(caps[i], max_cap, freqs[i], max_freq, have_freqs))
+                    {
+                        if (!set_performance_core_bit(i))
+                        {
+                            free(performance_cores);
+                            performance_cores = NULL;
+                            performance_cores_capacity = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        free(freqs);
+        free(caps);
+    }
 }
 
 /* for 'data', max_len is the array count. for 'dataex', max_len is in bytes */

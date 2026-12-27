@@ -1576,14 +1576,100 @@ BOOL WINAPI GetSystemCpuSetInformation(SYSTEM_CPU_SET_INFORMATION *info, ULONG b
 }
 
 
+static BOOL cpu_set_ids_to_mask( const ULONG *cpu_set_ids, ULONG count, ULONG64 *mask_out )
+{
+    SYSTEM_CPU_SET_INFORMATION *sets;
+    HANDLE process = NULL;
+    ULONG len = 0, i;
+    ULONG64 mask = 0;
+    NTSTATUS status;
+
+    if (count && !cpu_set_ids)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    if (!count)
+    {
+        *mask_out = 0;
+        return TRUE;
+    }
+
+    status = NtQuerySystemInformationEx( SystemCpuSetInformation, &process, sizeof(process), NULL, 0, &len );
+    if (status != STATUS_BUFFER_TOO_SMALL || !len)
+    {
+        set_ntstatus( status ? status : STATUS_UNSUCCESSFUL );
+        return FALSE;
+    }
+
+    sets = RtlAllocateHeap( GetProcessHeap(), 0, len );
+    if (!sets)
+    {
+        SetLastError( ERROR_OUTOFMEMORY );
+        return FALSE;
+    }
+    status = NtQuerySystemInformationEx( SystemCpuSetInformation, &process, sizeof(process), sets, len, &len );
+    if (status)
+    {
+        RtlFreeHeap( GetProcessHeap(), 0, sets );
+        set_ntstatus( status );
+        return FALSE;
+    }
+
+    for (i = 0; i < count; ++i)
+    {
+        ULONG ofs = 0;
+        BOOL found = FALSE;
+
+        while (ofs < len)
+        {
+            const SYSTEM_CPU_SET_INFORMATION *entry = (const SYSTEM_CPU_SET_INFORMATION *)((const BYTE *)sets + ofs);
+
+            if (entry->Size < sizeof(*entry) || entry->Size > len - ofs) break;
+            if (entry->Type == CpuSetInformation && entry->CpuSet.Id == cpu_set_ids[i])
+            {
+                BYTE idx = entry->CpuSet.LogicalProcessorIndex;
+                if (idx < 64)
+                    mask |= (ULONG64)1 << idx;
+                found = TRUE;
+                break;
+            }
+            ofs += entry->Size;
+        }
+        if (!found)
+        {
+            RtlFreeHeap( GetProcessHeap(), 0, sets );
+            SetLastError( ERROR_INVALID_PARAMETER );
+            return FALSE;
+        }
+    }
+
+    RtlFreeHeap( GetProcessHeap(), 0, sets );
+    if (!mask)
+    {
+        SetLastError( ERROR_INVALID_PARAMETER );
+        return FALSE;
+    }
+    *mask_out = mask;
+    return TRUE;
+}
+
+
 /***********************************************************************
  *           SetThreadSelectedCpuSets   (kernelbase.@)
  */
 BOOL WINAPI SetThreadSelectedCpuSets(HANDLE thread, const ULONG *cpu_set_ids, ULONG count)
 {
-    FIXME( "thread %p, cpu_set_ids %p, count %lu stub.\n", thread, cpu_set_ids, count );
+    ULONG64 mask = 0;
 
-    return TRUE;
+    TRACE( "thread %p, cpu_set_ids %p, count %lu.\n", thread, cpu_set_ids, count );
+
+    if (!cpu_set_ids_to_mask( cpu_set_ids, count, &mask ))
+        return FALSE;
+
+    return set_ntstatus( NtSetInformationThread( thread, ThreadSelectedCpuSets,
+                                                 count ? &mask : NULL,
+                                                 count ? sizeof(mask) : 0 ));
 }
 
 
@@ -1592,9 +1678,16 @@ BOOL WINAPI SetThreadSelectedCpuSets(HANDLE thread, const ULONG *cpu_set_ids, UL
  */
 BOOL WINAPI SetProcessDefaultCpuSets(HANDLE process, const ULONG *cpu_set_ids, ULONG count)
 {
-    FIXME( "process %p, cpu_set_ids %p, count %lu stub.\n", process, cpu_set_ids, count );
+    ULONG64 mask = 0;
 
-    return TRUE;
+    TRACE( "process %p, cpu_set_ids %p, count %lu.\n", process, cpu_set_ids, count );
+
+    if (!cpu_set_ids_to_mask( cpu_set_ids, count, &mask ))
+        return FALSE;
+
+    return set_ntstatus( NtSetInformationProcess( process, ProcessDefaultCpuSetsInformation,
+                                                  count ? &mask : NULL,
+                                                  count ? sizeof(mask) : 0 ));
 }
 
 

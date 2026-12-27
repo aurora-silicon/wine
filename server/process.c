@@ -715,6 +715,7 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
     list_init( &process->views );
 
     process->end_time = 0;
+    process->default_cpu_set = 0;
 
     if (sd && !default_set_sd( &process->obj, sd, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
                                DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION ))
@@ -1753,17 +1754,38 @@ static void set_process_affinity( struct process *process, affinity_t affinity )
     }
 }
 
+static void set_process_default_cpu_set( struct process *process, affinity_t cpu_set )
+{
+    struct thread *thread;
+
+    if (!process->running_threads)
+    {
+        set_error( STATUS_PROCESS_IS_TERMINATING );
+        return;
+    }
+
+    process->default_cpu_set = cpu_set;
+
+    LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
+    {
+        if (thread->state != TERMINATED && !thread->cpu_set) apply_thread_affinity( thread );
+    }
+}
+
 /* set information about a process */
 DECL_HANDLER(set_process_info)
 {
     struct process *process;
+    unsigned int access = (req->mask == SET_PROCESS_INFO_DEFAULT_CPU_SET) ? PROCESS_SET_LIMITED_INFORMATION
+                                                                          : PROCESS_SET_INFORMATION;
 
-    if ((process = get_process_from_handle( req->handle, PROCESS_SET_INFORMATION )))
+    if ((process = get_process_from_handle( req->handle, access )))
     {
         if (req->mask & SET_PROCESS_INFO_PRIORITY) set_process_priority( process, req->priority );
         if (req->mask & SET_PROCESS_INFO_BASE_PRIORITY) set_process_base_priority( process, req->base_priority );
         if (req->mask & SET_PROCESS_INFO_DISABLE_BOOST) set_process_disable_boost( process, req->disable_boost );
         if (req->mask & SET_PROCESS_INFO_AFFINITY) set_process_affinity( process, req->affinity );
+        else if (req->mask & SET_PROCESS_INFO_DEFAULT_CPU_SET) set_process_default_cpu_set( process, req->affinity );
         if (req->mask & SET_PROCESS_INFO_TOKEN)
         {
             struct token *token;

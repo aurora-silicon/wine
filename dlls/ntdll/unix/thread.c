@@ -2576,6 +2576,38 @@ NTSTATUS WINAPI NtSetInformationThread( HANDLE handle, THREADINFOCLASS class,
         return status;
     }
 
+    case ThreadSelectedCpuSets:
+    {
+        ULONG64 mask = 0;
+
+        if (length % sizeof(ULONG64)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (length > 32 * sizeof(ULONG64)) return STATUS_INVALID_PARAMETER;
+        if (length)
+        {
+            unsigned int i;
+
+            if (!data) return STATUS_ACCESS_VIOLATION;
+            for (i = 1; i < length / sizeof(ULONG64); ++i)
+            {
+                ULONG64 extra;
+                memcpy( &extra, (const char *)data + i * sizeof(ULONG64), sizeof(extra) );
+                if (extra) return STATUS_INVALID_PARAMETER;
+            }
+            memcpy( &mask, data, sizeof(mask) );
+            if (mask & ~(ULONG64)get_system_affinity_mask())
+                return STATUS_INVALID_PARAMETER;
+        }
+        SERVER_START_REQ( set_thread_info )
+        {
+            req->handle   = wine_server_obj_handle( handle );
+            req->affinity = mask;
+            req->mask     = SET_THREAD_INFO_CPU_SET;
+            status = wine_server_call( req );
+        }
+        SERVER_END_REQ;
+        return status;
+    }
+
     case ThreadHideFromDebugger:
         if (length) return STATUS_INFO_LENGTH_MISMATCH;
         SERVER_START_REQ( set_thread_info )

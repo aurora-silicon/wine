@@ -1816,6 +1816,37 @@ NTSTATUS WINAPI NtSetInformationProcess( HANDLE handle, PROCESSINFOCLASS class, 
         SERVER_END_REQ;
         break;
     }
+    case ProcessDefaultCpuSetsInformation:
+    {
+        ULONG64 mask = 0;
+
+        if (size % sizeof(ULONG64)) return STATUS_INFO_LENGTH_MISMATCH;
+        if (size > 32 * sizeof(ULONG64)) return STATUS_INVALID_PARAMETER;
+        if (size)
+        {
+            unsigned int i;
+
+            if (!info) return STATUS_ACCESS_VIOLATION;
+            for (i = 1; i < size / sizeof(ULONG64); ++i)
+            {
+                ULONG64 extra;
+                memcpy( &extra, (const char *)info + i * sizeof(ULONG64), sizeof(extra) );
+                if (extra) return STATUS_INVALID_PARAMETER;
+            }
+            memcpy( &mask, info, sizeof(mask) );
+            if (mask & ~(ULONG64)get_system_affinity_mask())
+                return STATUS_INVALID_PARAMETER;
+        }
+        SERVER_START_REQ( set_process_info )
+        {
+            req->handle   = wine_server_obj_handle( handle );
+            req->affinity = mask;
+            req->mask     = SET_PROCESS_INFO_DEFAULT_CPU_SET;
+            ret = wine_server_call( req );
+        }
+        SERVER_END_REQ;
+        break;
+    }
     case ProcessPriorityClass:
         if (size != sizeof(PROCESS_PRIORITY_CLASS)) return STATUS_INVALID_PARAMETER;
         else

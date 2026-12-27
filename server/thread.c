@@ -427,6 +427,7 @@ static inline void init_thread_structure( struct thread *thread )
     thread->wait_fd         = NULL;
     thread->state           = RUNNING;
     thread->exit_code       = 0;
+    thread->cpu_set         = 0;
     thread->priority        = 0;
     thread->base_priority   = 0;
     thread->disable_boost   = 0;
@@ -798,19 +799,24 @@ struct thread *get_thread_from_pid( int pid )
     return NULL;
 }
 
-int set_thread_affinity( struct thread *thread, affinity_t affinity )
+int apply_thread_affinity( struct thread *thread )
 {
     int ret = 0;
 #ifdef HAVE_SCHED_SETAFFINITY
     if (thread->unix_tid != -1)
     {
+        affinity_t cpu_set = thread->cpu_set ? thread->cpu_set : thread->process->default_cpu_set;
+        affinity_t effective = thread->affinity;
         cpu_set_t set;
-        int i;
+        int i, count = 0;
         affinity_t mask;
+
+        if (cpu_set && (effective & cpu_set))
+            effective &= cpu_set;
 
         CPU_ZERO( &set );
         for (i = 0, mask = 1; mask; i++, mask <<= 1)
-            if (affinity & mask)
+            if (effective & mask)
             {
                 if (thread->process->cpu_override.cpu_count)
                 {
@@ -822,11 +828,22 @@ int set_thread_affinity( struct thread *thread, affinity_t affinity )
                 {
                     CPU_SET( i, &set );
                 }
+                count++;
             }
-        ret = sched_setaffinity( thread->unix_tid, sizeof(set), &set );
+        if (count) ret = sched_setaffinity( thread->unix_tid, sizeof(set), &set );
     }
 #endif
-    if (!ret) thread->affinity = affinity;
+    return ret;
+}
+
+int set_thread_affinity( struct thread *thread, affinity_t affinity )
+{
+    affinity_t old = thread->affinity;
+    int ret;
+
+    thread->affinity = affinity;
+    ret = apply_thread_affinity( thread );
+    if (ret) thread->affinity = old;
     return ret;
 }
 
@@ -967,6 +984,16 @@ static void set_thread_info( struct thread *thread,
         {
             if (affinity & ~thread->process->affinity) thread->process->affinity = ~0;
             if (set_thread_affinity( thread, affinity )) file_set_error();
+        }
+    }
+    else if (req->mask & SET_THREAD_INFO_CPU_SET)
+    {
+        if (thread->state == TERMINATED)
+            set_error( STATUS_THREAD_IS_TERMINATING );
+        else
+        {
+            thread->cpu_set = req->affinity;
+            apply_thread_affinity( thread );
         }
     }
     if (req->mask & SET_THREAD_INFO_TOKEN)
@@ -1979,8 +2006,9 @@ DECL_HANDLER(get_thread_times)
 DECL_HANDLER(set_thread_info)
 {
     struct thread *thread;
-    unsigned int access = (req->mask == SET_THREAD_INFO_DESCRIPTION) ? THREAD_SET_LIMITED_INFORMATION
-                                                                     : THREAD_SET_INFORMATION;
+    unsigned int access = (req->mask == SET_THREAD_INFO_DESCRIPTION ||
+                           req->mask == SET_THREAD_INFO_CPU_SET) ? THREAD_SET_LIMITED_INFORMATION
+                                                                 : THREAD_SET_INFORMATION;
 
     if ((thread = get_thread_from_handle( req->handle, access )))
     {

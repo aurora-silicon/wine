@@ -338,6 +338,8 @@ void wayland_surface_coords_to_window(struct wayland_surface *surface,
 struct wayland_client_surface *wayland_client_surface_create(HWND hwnd);
 void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel);
 void wayland_surface_detach_client_surfaces(struct wayland_surface *surface);
+BOOL wayland_client_surface_update_opaque(struct wayland_client_surface *client);
+BOOL wayland_surface_update_client_opaque(struct wayland_surface *surface);
 BOOL wayland_surface_set_input_region(struct wayland_surface *surface, BOOL empty);
 void wayland_surface_ensure_contents(struct wayland_surface *surface);
 void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);

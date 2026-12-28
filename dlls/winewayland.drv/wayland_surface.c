@@ -613,6 +613,63 @@ BOOL wayland_surface_set_input_region(struct wayland_surface *surface, BOOL empt
     return TRUE;
 }
 
+static BOOL wayland_client_surface_apply_opaque(struct wayland_client_surface *client,
+                                                int width, int height, BOOL opaque)
+{
+    if (opaque)
+    {
+        struct wl_region *opaque_region =
+            wl_compositor_create_region(process_wayland.wl_compositor);
+        if (opaque_region)
+        {
+            wl_region_add(opaque_region, 0, 0, width, height);
+            wl_surface_set_opaque_region(client->wl_surface, opaque_region);
+            wl_region_destroy(opaque_region);
+        }
+        else
+        {
+            opaque = FALSE;
+        }
+    }
+    else
+    {
+        wl_surface_set_opaque_region(client->wl_surface, NULL);
+    }
+
+    client->opaque = opaque;
+    return TRUE;
+}
+
+BOOL wayland_client_surface_update_opaque(struct wayland_client_surface *client)
+{
+    BOOL opaque;
+
+    if (!client->has_geometry || !client->toplevel)
+        return FALSE;
+
+    opaque = !(NtUserGetWindowLongW(client->client.hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) &&
+             !(NtUserGetWindowLongW(client->toplevel, GWL_EXSTYLE) & WS_EX_LAYERED);
+
+    if (opaque == client->opaque)
+        return FALSE;
+
+    TRACE("hwnd=%p toplevel=%p %dx%d opaque=%u\n",
+          client->client.hwnd, client->toplevel, client->width, client->height, opaque);
+
+    return wayland_client_surface_apply_opaque(client, client->width, client->height, opaque);
+}
+
+BOOL wayland_surface_update_client_opaque(struct wayland_surface *surface)
+{
+    struct wayland_client_surface *client;
+    BOOL updated = FALSE;
+
+    wl_list_for_each(client, &surface->client_surfaces, link)
+        updated |= wayland_client_surface_update_opaque(client);
+
+    return updated;
+}
+
 /**********************************************************************
  *          wayland_surface_reconfigure_client
  *
@@ -676,33 +733,12 @@ static BOOL wayland_surface_reconfigure_client(struct wayland_surface *surface,
         wp_viewport_set_destination(client->wp_viewport, width, height);
 
     if (size_changed || opaque != client->opaque)
-    {
-        if (opaque)
-        {
-            struct wl_region *opaque_region =
-                wl_compositor_create_region(process_wayland.wl_compositor);
-            if (opaque_region)
-            {
-                wl_region_add(opaque_region, 0, 0, width, height);
-                wl_surface_set_opaque_region(client->wl_surface, opaque_region);
-                wl_region_destroy(opaque_region);
-            }
-            else
-            {
-                opaque = FALSE;
-            }
-        }
-        else
-        {
-            wl_surface_set_opaque_region(client->wl_surface, NULL);
-        }
-    }
+        wayland_client_surface_apply_opaque(client, width, height, opaque);
 
     client->x = x;
     client->y = y;
     client->width = width;
     client->height = height;
-    client->opaque = opaque;
     client->has_geometry = TRUE;
 
     return parent_changed;

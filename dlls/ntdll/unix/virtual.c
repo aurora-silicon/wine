@@ -456,6 +456,7 @@ static UINT_PTR host_page_mask;
 static const UINT_PTR host_page_size = 0x1000;
 static const UINT_PTR host_page_mask = 0xfff;
 #endif
+SIZE_T kernel_stack_guard_size = 0x1000;
 
 /* Note: these are Windows limits, you cannot change them. */
 #if defined(__i386__) || defined(__x86_64__)
@@ -4313,6 +4314,7 @@ void virtual_init(void)
     host_page_mask = host_page_size - 1;
     TRACE( "host page size: %uk\n", (UINT)host_page_size / 1024 );
 #endif
+    kernel_stack_guard_size = max( page_size, (SIZE_T)host_page_size );
 
 #ifdef _WIN64
     host_addr_space_limit = get_host_addr_space_limit();
@@ -4795,8 +4797,9 @@ void virtual_free_teb( TEB *teb )
 #ifdef __aarch64__
     if (teb->ChpeV2CpuAreaInfo)
     {
+        ptr = (char *)teb->ChpeV2CpuAreaInfo - kernel_stack_guard_size;
         size = 0;
-        NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
+        NtFreeVirtualMemory( GetCurrentProcess(), &ptr, &size, MEM_RELEASE );
     }
 #endif
     if (thread_data->kernel_stack)
@@ -5126,6 +5129,10 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     }
     else
     {
+#ifdef MADV_NOHUGEPAGE
+        /* Keep demand-paged kernel stacks from faulting THP/mTHP folios on shallow threads. */
+        madvise( view->base, view->size, MADV_NOHUGEPAGE );
+#endif
         /* setup kernel stack no access guard page */
         set_page_vprot( view->base, kernel_stack_guard_size, VPROT_COMMITTED | VPROT_READ );
         mprotect_range( view->base, kernel_stack_guard_size, 0, 0 );
@@ -5137,7 +5144,7 @@ NTSTATUS virtual_alloc_thread_stack( INITIAL_TEB *stack, ULONG_PTR limit_low, UL
     stack->OldStackLimit = 0;
     stack->DeallocationStack = view->base;
     stack->StackBase = (char *)view->base + view->size;
-    stack->StackLimit = (char *)view->base + (guard_page ? 2 * host_page_size : 0);
+    stack->StackLimit = (char *)view->base + (guard_page ? 2 * host_page_size : kernel_stack_guard_size);
 done:
     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
     return status;

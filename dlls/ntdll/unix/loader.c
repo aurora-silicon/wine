@@ -2236,7 +2236,27 @@ BOOL fsync_help_simulated_pulse;
 BOOL localsystem_sid;
 BOOL simulate_writecopy;
 BOOL wine_allocs_2g_limit;
-SIZE_T kernel_stack_size = 0x100000;
+#ifdef _WIN64
+#define DEFAULT_KERNEL_STACK_SIZE 0x400000
+#define MAX_KERNEL_STACK_SIZE     0x4000000
+#else
+#define DEFAULT_KERNEL_STACK_SIZE 0x100000
+#define MAX_KERNEL_STACK_SIZE     0x1000000
+#endif
+SIZE_T kernel_stack_size = DEFAULT_KERNEL_STACK_SIZE;
+
+static SIZE_T sanitize_kernel_stack_size( SIZE_T size )
+{
+    SIZE_T min_size = max( (SIZE_T)0x20000, kernel_stack_guard_size + 0x10000 );
+#ifdef PTHREAD_STACK_MIN
+    long pthread_min = PTHREAD_STACK_MIN;
+
+    if (pthread_min > 0 && (SIZE_T)pthread_min > min_size) min_size = pthread_min;
+#endif
+    if (size < min_size) size = min_size;
+    if (size > MAX_KERNEL_STACK_SIZE) size = MAX_KERNEL_STACK_SIZE;
+    return (size + kernel_stack_guard_size - 1) & ~(kernel_stack_guard_size - 1);
+}
 long long ram_reporting_bias;
 BOOL alert_simulate_sched_quantum;
 BOOL fsync_simulate_sched_quantum;
@@ -2361,10 +2381,30 @@ static void hacks_init(void)
     }
 
     if ((env_str = getenv( "WINE_KERNEL_STACK_SIZE" )))
-        kernel_stack_size = atoll( env_str ) * 1024;
+    {
+        char *end;
+        long long val;
+
+        errno = 0;
+        val = strtoll( env_str, &end, 10 );
+        if (end != env_str && *end == 0 && val > 0)
+        {
+            if (errno == ERANGE || (ULONGLONG)val > MAX_KERNEL_STACK_SIZE / 1024)
+                kernel_stack_size = MAX_KERNEL_STACK_SIZE;
+            else
+                kernel_stack_size = (SIZE_T)val * 1024;
+            kernel_stack_size = sanitize_kernel_stack_size( kernel_stack_size );
+        }
+        else
+        {
+            WARN( "ignoring invalid WINE_KERNEL_STACK_SIZE=%s\n", debugstr_a(env_str) );
+        }
+    }
     else if (sgi && !strcmp( sgi, "702700" ))
-        kernel_stack_size = 200 * 1024;
-    if (kernel_stack_size != 0x100000)
+    {
+        kernel_stack_size = sanitize_kernel_stack_size( 200 * 1024 );
+    }
+    if (kernel_stack_size != DEFAULT_KERNEL_STACK_SIZE)
         ERR( "HACK: setting kernel_stack_size to %luKB.\n", (long)(kernel_stack_size / 1024) );
 
     if (sgi && (0

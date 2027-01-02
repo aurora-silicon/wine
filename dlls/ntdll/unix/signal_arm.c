@@ -739,7 +739,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     ULONG sp = (frame->sp - offsetof( struct callback_stack_layout, args_data[len] ) - 8) & ~7;
     struct callback_stack_layout *stack = (struct callback_stack_layout *)sp;
 
-    if ((char *)ntdll_get_thread_data()->kernel_stack + min_kernel_stack > (char *)&frame)
+    if ((char *)ntdll_get_thread_data()->kernel_stack + get_min_kernel_stack() > (char *)&frame)
         return STATUS_STACK_OVERFLOW;
 
     stack->args = stack->args_data;

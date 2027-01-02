@@ -1946,7 +1946,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
     ULONG64 rsp = (frame->rsp - offsetof( struct callback_stack_layout, args_data[len] )) & ~15;
     struct callback_stack_layout *stack = (struct callback_stack_layout *)rsp;
 
-    if ((char *)ntdll_get_thread_data()->kernel_stack + min_kernel_stack > (char *)&frame)
+    if ((char *)ntdll_get_thread_data()->kernel_stack + get_min_kernel_stack() > (char *)&frame)
         return STATUS_STACK_OVERFLOW;
 
     stack->args              = stack->args_data;
@@ -2810,7 +2810,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *sigcontext )
         struct xcontext *context;
 
         context = (struct xcontext *)(((ULONG_PTR)RSP_sig(ucontext) - 128 /* red zone */ - sizeof(*context)) & ~15);
-        if ((char *)context < (char *)ntdll_get_thread_data()->kernel_stack)
+        if ((char *)context < (char *)ntdll_get_thread_data()->kernel_stack + kernel_stack_guard_size)
         {
             ERR_(seh)( "kernel stack overflow.\n" );
             return;

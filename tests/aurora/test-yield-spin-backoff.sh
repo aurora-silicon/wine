@@ -7,7 +7,7 @@ src=${1:?usage: test-yield-spin-backoff.sh PATCHED_WINE_TREE [--benchmark]}/dlls
 shift
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-awk '/^NTSTATUS yield_once\(void\)/ { copy = 1 }
+awk '/^(static )?NTSTATUS yield_once\(void\)/ { copy = 1 }
      /^NTSTATUS WINAPI NtDelayExecution\(/ { delay = 1 }
      copy { print }
      delay && /^}/ { exit }' "$src" > "$tmp/yield.inc"

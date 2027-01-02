@@ -307,7 +307,7 @@ static void test_sync_and_pingpong(void)
 
     QueryPerformanceFrequency(&freq);
     printf("[TEST 2] Ping-pong NtAlertThreadByThreadId / WaitOnAddress & sync stress (WINE_ALERT_SPIN_US=%s)\n",
-           spin_env ? spin_env : "<default:50>");
+           spin_env ? spin_env : "<default:10>");
 
     /* Part A: Direct NtAlertThreadByThreadId ping-pong */
     memset(&pp, 0, sizeof(pp));

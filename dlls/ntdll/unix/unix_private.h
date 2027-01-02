@@ -30,6 +30,7 @@
 #include "wine/debug.h"
 
 struct msghdr;
+union tid_alert_entry;
 
 typedef struct
 {
@@ -119,6 +120,7 @@ struct ntdll_thread_data
     int                      *fsync_apc_futex;
     int                       section_depth; /* nesting depth of uninterrupted sections */
     BOOL                      server_gone;   /* the server closed our pipes: the thread was killed */
+    union tid_alert_entry    *alert_entry;   /* cached tid_alert_entry for this thread */
 };
 
 C_ASSERT( sizeof(struct ntdll_thread_data) <= sizeof(((TEB *)0)->GdiTebBatch) );
@@ -425,7 +427,6 @@ extern NTSTATUS wow64_wine_spawnvp( void *args );
 
 extern void dbg_init(void);
 
-extern NTSTATUS yield_once(void);
 extern void close_inproc_sync( HANDLE handle );
 
 extern NTSTATUS call_user_apc_dispatcher( CONTEXT *context_ptr, unsigned int flags, ULONG_PTR arg1, ULONG_PTR arg2,

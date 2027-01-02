@@ -1273,18 +1273,19 @@ struct cpu_topology_override
 /* Set a process information */
 @REQ(set_process_info)
     obj_handle_t handle;       /* process handle */
-    affinity_t   affinity;     /* affinity mask */
+    affinity_t   affinity;     /* affinity or default CPU set mask */
     int          priority;     /* priority class */
     int          base_priority; /* process base priority */
     int          disable_boost; /* disable process priority boost */
     obj_handle_t token;        /* primary token */
     int          mask;         /* setting mask (see below) */
 @END
-#define SET_PROCESS_INFO_PRIORITY      0x01
-#define SET_PROCESS_INFO_BASE_PRIORITY 0x02
-#define SET_PROCESS_INFO_DISABLE_BOOST 0x04
-#define SET_PROCESS_INFO_AFFINITY      0x08
-#define SET_PROCESS_INFO_TOKEN         0x10
+#define SET_PROCESS_INFO_PRIORITY        0x01
+#define SET_PROCESS_INFO_BASE_PRIORITY   0x02
+#define SET_PROCESS_INFO_DISABLE_BOOST   0x04
+#define SET_PROCESS_INFO_AFFINITY        0x08
+#define SET_PROCESS_INFO_TOKEN           0x10
+#define SET_PROCESS_INFO_DEFAULT_CPU_SET 0x20
 
 
 /* Retrieve information about a thread */
@@ -1327,7 +1328,7 @@ struct cpu_topology_override
     obj_handle_t handle;       /* thread handle */
     int          priority;     /* current thread priority */
     int          base_priority;/* base priority level (relative to process base priority class) */
-    affinity_t   affinity;     /* affinity mask */
+    affinity_t   affinity;     /* affinity or selected CPU set mask */
     affinity_t   system_affinity; /* process system affinity mask */
     client_ptr_t entry_point;  /* thread entry point */
     obj_handle_t token;        /* impersonation token */
@@ -1344,6 +1345,7 @@ struct cpu_topology_override
 #define SET_THREAD_INFO_DESCRIPTION     0x040
 #define SET_THREAD_INFO_DBG_HIDDEN      0x080
 #define SET_THREAD_INFO_DISABLE_BOOST   0x100
+#define SET_THREAD_INFO_CPU_SET         0x200
 
 
 /* Suspend a thread */

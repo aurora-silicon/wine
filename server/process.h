@@ -57,6 +57,7 @@ struct process
     timeout_t            start_time;      /* absolute time at process start */
     timeout_t            end_time;        /* absolute time at process end */
     affinity_t           affinity;        /* process affinity mask */
+    affinity_t           default_cpu_set; /* default CPU set mask */
     int                  priority;        /* priority class */
     int                  base_priority;   /* base priority to calculate thread priority */
     int                  disable_boost;   /* disable priority boost */

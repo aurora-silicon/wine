@@ -729,6 +729,18 @@ void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
                 wl_display_flush(process_wayland.wl_display);
             }
         }
+
+        if (changed & WS_EX_LAYERED)
+        {
+            BOOL updated = FALSE;
+
+            if (data->wayland_surface)
+                updated |= wayland_surface_update_client_opaque(data->wayland_surface);
+            if (data->client_surface)
+                updated |= wayland_client_surface_update_opaque(data->client_surface);
+            if (updated)
+                wl_display_flush(process_wayland.wl_display);
+        }
     }
 
     wayland_win_data_release(data);

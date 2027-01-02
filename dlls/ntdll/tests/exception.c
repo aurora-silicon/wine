@@ -7898,7 +7898,9 @@ static void test_thread_context(void)
     context.ContextFlags = CONTEXT_CONTROL;
     status = pNtGetContextThread( thread, &context );
     ok( !status, "NtGetContextThread failed %08lx\n", status );
-    ok( (orig_context.Cpsr ^ context.Cpsr) == 0xf620fc30, "unexpected cpsr modification = %lx\n",
+    /* Apple Silicon Linux with HWCAP3_APPLE_APFLG also preserves bit 27 (0x08000000). */
+    ok( (orig_context.Cpsr ^ context.Cpsr) == 0xf620fc30 ||
+        (orig_context.Cpsr ^ context.Cpsr) == 0xfe20fc30, "unexpected cpsr modification = %lx\n",
         orig_context.Cpsr ^ context.Cpsr );
 
     status = pNtSetContextThread( thread, &orig_context );

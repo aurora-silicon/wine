@@ -629,7 +629,14 @@ static inline NTSTATUS map_section( HANDLE mapping, void **ptr, SIZE_T *size, UL
                                0, NULL, size, ViewShare, 0, protect );
 }
 
-static const ULONG cpsr_user_mask = 0xf620fc30;
+#define CPSR_USER_MASK 0xf620fc30u
+/* Mask for 32-bit ARM contexts; ARM64 uses arm64_cpsr_user_mask below. */
+static const ULONG cpsr_user_mask = CPSR_USER_MASK;
+#ifdef __aarch64__
+extern ULONG arm64_cpsr_user_mask;
+#else
+static const ULONG arm64_cpsr_user_mask = CPSR_USER_MASK;
+#endif
 
 /* LDT definitions */
 

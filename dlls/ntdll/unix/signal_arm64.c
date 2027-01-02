@@ -34,6 +34,9 @@
 #include <stdio.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef HAVE_SYS_AUXV_H
+# include <sys/auxv.h>
+#endif
 #ifdef HAVE_SYS_PARAM_H
 # include <sys/param.h>
 #endif
@@ -203,10 +206,25 @@ C_ASSERT( offsetof( struct syscall_frame, fp_saved ) == 0x124 );
 C_ASSERT( sizeof( struct syscall_frame ) == 0x330 );
 
 
+#if defined(__linux__) && defined(HAVE_SYS_AUXV_H) && defined(HAVE_GETAUXVAL)
+#ifndef AT_HWCAP3
+# define AT_HWCAP3 29
+#endif
+#ifndef HWCAP3_APPLE_APFLG
+# define HWCAP3_APPLE_APFLG (1UL << 63)
+#endif
+#define CPSR_APPLE_AF_BIT 0x08000000u
+#endif
+
+ULONG arm64_cpsr_user_mask = CPSR_USER_MASK;
+
 /* Preserve all CPSR bits not covered by user context in signal handlers.
  * Additionally, preserve the host SSBS bit, which is allowed to be set on
  * Windows, but is volatile and restored on kernel transition anyway. */
-static const ULONG cpsr_host_mask = ~cpsr_user_mask | 0x1000;
+static inline ULONG get_cpsr_host_mask(void)
+{
+    return ~arm64_cpsr_user_mask | 0x1000;
+}
 
 /***********************************************************************
  *           context_init_empty_xstate
@@ -348,7 +366,7 @@ static void save_context( CONTEXT *context, const ucontext_t *sigcontext )
     context->Lr   = LR_sig(sigcontext);     /* Link register */
     context->Sp   = SP_sig(sigcontext);     /* Stack pointer */
     context->Pc   = PC_sig(sigcontext);     /* Program Counter */
-    context->Cpsr = PSTATE_sig(sigcontext) & cpsr_user_mask; /* Current State Register */
+    context->Cpsr = PSTATE_sig(sigcontext) & arm64_cpsr_user_mask; /* Current State Register */
     for (i = 0; i <= 28; i++) context->X[i] = REGn_sig( i, sigcontext );
     if (save_fpu( context->V, &context->Fpcr, &context->Fpsr, sigcontext ))
         context->ContextFlags |= CONTEXT_FLOATING_POINT;
@@ -362,6 +380,7 @@ static void save_context( CONTEXT *context, const ucontext_t *sigcontext )
  */
 static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
 {
+    ULONG host_mask = get_cpsr_host_mask();
     DWORD i;
 
     if (is_emulated_code( context->Pc ))
@@ -382,7 +401,7 @@ static void restore_context( const CONTEXT *context, ucontext_t *sigcontext )
 
     FP_sig(sigcontext)     = context->Fp;   /* Frame pointer */
     LR_sig(sigcontext)     = context->Lr;   /* Link register */
-    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & cpsr_host_mask) | (context->Cpsr & ~cpsr_host_mask);
+    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & host_mask) | (context->Cpsr & ~host_mask);
     for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = context->X[i];
     restore_fpu( context, sigcontext );
 }
@@ -466,7 +485,7 @@ nt_set_context_thread( HANDLE handle, const CONTEXT *context )
         frame->lr    = context->Lr;
         frame->sp    = context->Sp;
         frame->pc    = context->Pc;
-        frame->cpsr  = context->Cpsr & cpsr_user_mask;
+        frame->cpsr  = context->Cpsr & arm64_cpsr_user_mask;
         if (is_emulated_code( frame->pc )) flags |= RESTORE_FLAGS_EMULATION;
         else frame->restore_flags &= ~RESTORE_FLAGS_EMULATION;
     }
@@ -1456,7 +1475,7 @@ static void save_syscall_entry_frame( ucontext_t *sigcontext )
     frame->lr = REGn_sig( 9, sigcontext );
     frame->sp = SP_sig(sigcontext);
     frame->pc = LR_sig(sigcontext);
-    frame->cpsr = PSTATE_sig(sigcontext) & cpsr_user_mask;
+    frame->cpsr = PSTATE_sig(sigcontext) & arm64_cpsr_user_mask;
     frame->restore_flags = 0;
     frame->syscall_id = REGn_sig( 8, sigcontext );
     frame->fp_saved = save_fpu( frame->v, &frame->fpcr, &frame->fpsr, sigcontext );
@@ -1575,7 +1594,7 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     }
     FP_sig(sigcontext)     = frame->fp;
     LR_sig(sigcontext)     = frame->lr;
-    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & cpsr_host_mask) | frame->cpsr;
+    PSTATE_sig(sigcontext) = (PSTATE_sig(sigcontext) & get_cpsr_host_mask()) | frame->cpsr;
     for (i = 0; i <= 28; i++) REGn_sig( i, sigcontext ) = frame->x[i];
 
 #ifdef linux
@@ -1610,6 +1629,13 @@ NTSTATUS get_thread_ldt_entry( HANDLE handle, THREAD_DESCRIPTOR_INFORMATION *inf
  */
 void signal_init_threading(void)
 {
+#if defined(__linux__) && defined(HAVE_SYS_AUXV_H) && defined(HAVE_GETAUXVAL)
+    /* Apple Silicon Linux with APFLG stores x86 parity/adjust flags in NZCV
+     * bits 26 and 27. Bit 26 is already in CPSR_USER_MASK; allow bit 27 as
+     * well so context capture/restore preserves both flags. */
+    if (getauxval( AT_HWCAP3 ) & HWCAP3_APPLE_APFLG)
+        arm64_cpsr_user_mask |= CPSR_APPLE_AF_BIT;
+#endif
 }
 
 
